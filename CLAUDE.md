@@ -67,4 +67,8 @@ src/maicraft/
 
 dev 是开发主线，平时不动版本号；发布时的步骤与版本号规则见 [docs/release.md](docs/release.md)。
 
+## 设计文档
+
+- [记忆与数据存储设计](docs/memory-and-storage-design.md)：提案，尚未实现，等待讨论。
+
 请用中文与我交流，并尽可能使用中文注释。
