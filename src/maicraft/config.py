@@ -22,7 +22,7 @@ class MetaConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    version: str = Field(default="0.5.0", description="配置格式的版本，只用来和模板比较")
+    version: str = Field(default="0.5.1", description="配置格式的版本，只用来和模板比较")
 
 
 class LoggingConfig(BaseModel):
@@ -83,6 +83,9 @@ class AgentConfig(BaseModel):
     max_empty_turns: int = Field(default=3, ge=1, le=20, description="连续多少轮没有实际动作后停下")
     long_term_goal: str = Field(default="", description="长期目标，原样放进提示词")
     keep_recent_results: int = Field(default=6, ge=1, le=30, description="提示词里保留最近几条动作结果")
+    memory_context_max_chars: int = Field(
+        default=1500, ge=100, le=20000, description="每轮记忆背景一节的总字符上限，超了就截断"
+    )
 
 
 class ChatConfig(BaseModel):

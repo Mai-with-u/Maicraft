@@ -4,7 +4,7 @@
 
 [meta]
 # 配置结构版本（只读，由升级流程自动推进）
-version = "0.5.0"
+version = "0.5.1"
 
 [logging]
 # 是否写日志文件
@@ -59,6 +59,8 @@ max_empty_turns = 3
 long_term_goal = ""
 # 提示词里保留最近几条动作结果
 keep_recent_results = 6
+# 每轮记忆背景一节的总字符上限，超了就截断
+memory_context_max_chars = 1500
 
 [chat]
 # 除角色名之外还接受哪些称呼

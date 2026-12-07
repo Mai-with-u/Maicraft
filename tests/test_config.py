@@ -93,7 +93,7 @@ def template_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
-# 0.4.0 格式的完整配置样本（0.5.0 之前的模板内容），用来验证 0.4.0 → 0.5.0 的升级
+# 0.4.0 格式的完整配置样本（0.5.1 之前的模板内容），用来验证 0.4.0 → 0.5.1 的升级
 TEMPLATE_040 = """\
 # Maicraft配置模板
 
@@ -174,7 +174,7 @@ branch_id = "maicraft"
 def test_defaults_from_template(template_dir):
     config = load_config()
 
-    assert config.meta.version == "0.5.0"
+    assert config.meta.version == "0.5.1"
     assert config.llm.model == "gpt-4o-mini"
     assert config.llm.api_key == ""
     assert config.llm.temperature == 0.2
@@ -271,8 +271,8 @@ level = "DEBUG"
     assert config.llm.temperature == 0.7
     assert config.llm.max_tokens == 1024
     assert config.logging.level == "DEBUG"
-    assert config.meta.version == "0.5.0"
-    assert data["meta"]["version"] == "0.5.0"
+    assert config.meta.version == "0.5.1"
+    assert data["meta"]["version"] == "0.5.1"
 
 
 def test_upgrade_from_030_template_keeps_user_values(template_dir):
@@ -296,7 +296,7 @@ def test_upgrade_from_030_template_keeps_user_values(template_dir):
         assert old_field not in text, f"旧的日志字段 {old_field} 被去掉"
     with open(template_dir / "config.toml", "rb") as f:
         data = tomllib.load(f)
-    assert data["meta"] == {"version": "0.5.0"}
+    assert data["meta"] == {"version": "0.5.1"}
     assert data["logging"] == {
         "enabled": True,
         "format": "text",
@@ -311,7 +311,7 @@ def test_upgrade_from_030_template_keeps_user_values(template_dir):
     assert config.logging.rotation == "5 MB"
     assert config.logging.retention == "3 days"
     assert config.llm.api_key == "sk-user-key"
-    assert config.meta.version == "0.5.0"
+    assert config.meta.version == "0.5.1"
 
 
 def test_upgrade_log_does_not_leak_secret_values(template_dir, monkeypatch):
@@ -362,7 +362,7 @@ def test_explicit_path_is_used(tmp_path):
     config = load_config(config_path)
 
     assert config_path.exists()
-    assert config.meta.version == "0.5.0"
+    assert config.meta.version == "0.5.1"
 
 
 def test_missing_template_reports_a_readable_error(tmp_path, monkeypatch):
@@ -418,7 +418,7 @@ level = "DEBUG"
         config = load_config()
 
         joined = "\n".join(recording.messages)
-        assert "旧配置读不到格式版本，按模板升级到 0.5.0" in joined, "版本号读不出时用单独的提示语"
+        assert "旧配置读不到格式版本，按模板升级到 0.5.1" in joined, "版本号读不出时用单独的提示语"
         assert "检测到模板版本更新" not in joined, "没有 None 被拼进版本对比的提示语"
         recording.messages.clear()
 
@@ -426,7 +426,7 @@ level = "DEBUG"
         assert (template_dir / "config.toml.backup").exists(), "升级前留备份"
         text = (template_dir / "config.toml").read_text(encoding="utf-8")
         assert "[bot]" not in text, "模板里没有的段被去掉"
-        assert config.meta.version == "0.5.0"
+        assert config.meta.version == "0.5.1"
         assert config.llm.model == "gpt-4o"
         assert config.llm.api_key == "sk-user-key"
         assert config.llm.temperature == 0.7
@@ -466,7 +466,7 @@ def test_main_prints_chinese_config_error_and_exits_nonzero(tmp_path, monkeypatc
 
 
 def test_upgrade_from_040_template_fills_new_keys(template_dir):
-    """0.4.0 配置升级到 0.5.0：补上 bearer_token、maigo.visibility 和 [server_bot] 段，
+    """0.4.0 配置升级到 0.5.1：补上 bearer_token、maigo.visibility 和 [server_bot] 段，
     用户已有的值保留，原文件留备份。"""
     old_config = TEMPLATE_040.replace('api_key = ""', 'api_key = "sk-user-key"').replace(
         'branch_id = "maicraft"', 'branch_id = "my-branch"'
@@ -477,11 +477,11 @@ def test_upgrade_from_040_template_fills_new_keys(template_dir):
 
     assert isinstance(config, MaicraftConfig)
     assert (template_dir / "config.toml.backup").exists(), "升级前留备份"
-    assert config.meta.version == "0.5.0"
+    assert config.meta.version == "0.5.1"
     with open(template_dir / "config.toml", "rb") as f:
         data = tomllib.load(f)
-    assert data["meta"]["version"] == "0.5.0"
-    # 0.5.0 的新键都是模板默认值
+    assert data["meta"]["version"] == "0.5.1"
+    # 0.5.1 的新键都是模板默认值
     assert data["mod"]["bearer_token"] == ""
     assert data["maigo"]["visibility"] == "group"
     assert data["server_bot"] == {
@@ -499,10 +499,10 @@ def test_upgrade_from_040_template_fills_new_keys(template_dir):
 
 
 def test_server_bot_section_defaults_when_missing(template_dir):
-    """0.5.0 配置缺 [server_bot] 段和缺新键：不做升级（模板版本相同），校验时补默认值。"""
+    """0.5.1 配置缺 [server_bot] 段和缺新键：不做升级（模板版本相同），校验时补默认值。"""
     config_text = """\
 [meta]
-version = "0.5.0"
+version = "0.5.1"
 
 [mod]
 url = "http://127.0.0.1:9999/mcp"
