@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 from maicraft.config import MaicraftConfig
 from maicraft.control_client import ControlClient, ControlRejected, ControlUnavailable
 from maicraft.guardrail import WakePlan, guardrail_of, wake_moment
+from maicraft.storage import LocalStore
 from maicraft.utils.logger import get_logger
 
 logger = get_logger("Supervisor")
@@ -37,6 +38,9 @@ WAKE_REASON_FIRST = "到达作息时段，角色上线"
 WAKE_REASON_HANDOVER = "真人退服，角色重新上线"
 WAKE_REASON_RESUME = "仍在时段内，接续上线"
 LOGOUT_REASON = "agent 进程退出，角色优雅下线"
+# 会话结束的下线原因（写进本地库活动记录）
+SESSION_END_KICKED = "真人客户端上线，角色被顶下线"
+SESSION_END_MOD_OFFLINE = "mod 让角色下线（时段结束或达到单趟上限）"
 
 
 class LifecycleState(Enum):
@@ -77,6 +81,7 @@ class Supervisor:
         *,
         control: ControlClient,
         agent: OnlineAgent,
+        store: LocalStore | None = None,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_now: Callable[[], dt.datetime] | None = None,
@@ -88,6 +93,8 @@ class Supervisor:
         """
         self._control = control
         self._agent = agent
+        # 本地 SQLite 存储；打不开时是 None，会话起止这次不落库
+        self._local_store = store
         self._sleep = sleep
         self._clock: Callable[[], float] = clock if clock is not None else self._loop_time_s
         self._wall_now: Callable[[], dt.datetime] = (
@@ -101,6 +108,7 @@ class Supervisor:
         self._online = False
         self._take_over = False
         self._agent_task: asyncio.Task[None] | None = None
+        self._session_row_id: int | None = None
         self._retry_index = 0
         self._next_wake_reason = WAKE_REASON_FIRST
 
@@ -207,6 +215,7 @@ class Supervisor:
         状态恢复后会走到 OFFLINE 分支）。
         """
         self._online = True
+        self._record_session_start()
         await self._agent.begin_online_session()
         self._agent_task = asyncio.create_task(self._agent.run())
         logger.info("agent 主循环已启动")
@@ -223,6 +232,7 @@ class Supervisor:
             if state in ("CLIENT_ONLINE", "HANDING_OVER"):
                 logger.info("真人客户端上线接管，停掉 agent 等退服")
                 await self._stop_agent()
+                self._record_session_end(SESSION_END_KICKED)
                 self._online = False
                 self._next_wake_reason = WAKE_REASON_HANDOVER
                 await self._wait_client_offline()
@@ -230,9 +240,33 @@ class Supervisor:
             if state == "OFFLINE":
                 logger.info("mod 让角色下线了，结束这趟会话")
                 await self._stop_agent()
+                self._record_session_end(SESSION_END_MOD_OFFLINE)
                 self._online = False
                 self._next_wake_reason = WAKE_REASON_RESUME
                 return
+
+    def _record_session_start(self) -> None:
+        """上线会话开始记一行；结束时按这一行补下线原因。写坏了只记日志。"""
+        if self._local_store is None:
+            return
+        try:
+            self._session_row_id = self._local_store.record_session_start(self._wall_now_ms())
+        except Exception as exc:  # noqa: BLE001 - 落库失败不影响会话
+            logger.warning(f"写本地库失败（会话开始）：{type(exc).__name__}: {exc}")
+            self._session_row_id = None
+
+    def _record_session_end(self, reason: str) -> None:
+        """给本次会话补上结束时刻与下线原因；没有记录过的开始行就不动。"""
+        row_id, self._session_row_id = self._session_row_id, None
+        if self._local_store is None or row_id is None:
+            return
+        try:
+            self._local_store.record_session_end(row_id, self._wall_now_ms(), reason)
+        except Exception as exc:  # noqa: BLE001 - 落库失败不影响会话收尾
+            logger.warning(f"写本地库失败（会话结束）：{type(exc).__name__}: {exc}")
+
+    def _wall_now_ms(self) -> int:
+        return int(self._wall_now().timestamp() * 1000)
 
     async def _restart_agent(self) -> None:
         """agent 循环意外退出而角色还在世界里：不经过唤醒，直接再开一个上线会话。"""
@@ -263,6 +297,7 @@ class Supervisor:
         try:
             await self._stop_agent()
             if self._online:
+                self._record_session_end(LOGOUT_REASON)
                 self._online = False
                 logger.info("请求 mod 让角色优雅下线")
                 try:

@@ -50,7 +50,7 @@ class WallClock:
 class Harness:
     """Supervisor 与假控制接口、假 agent、假时钟的组装：start 之后靠让出事件循环推进。"""
 
-    def __init__(self) -> None:
+    def __init__(self, store: Any | None = None) -> None:
         self.clock = ManualClock()
         self.http = ScriptedControlHttp()
         self.control = ControlClient("http://127.0.0.1:8766", sender=self.http)
@@ -66,6 +66,7 @@ class Harness:
             config,
             control=self.control,
             agent=self.agent,
+            store=store,
             clock=self.clock,
             sleep=self._sleep,
             wall_now=self.wall,
