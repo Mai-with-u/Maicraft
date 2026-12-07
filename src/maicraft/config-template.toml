@@ -4,7 +4,7 @@
 
 [meta]
 # 配置结构版本（只读，由升级流程自动推进）
-version = "0.4.0"
+version = "0.5.0"
 
 [logging]
 # 是否写日志文件
@@ -45,6 +45,8 @@ request_timeout_s = 120.0
 url = "http://127.0.0.1:8766/mcp"
 # 事件长轮询的单次等待毫秒数
 events_wait_ms = 25000
+# 访问 mod 端点用的 Bearer 令牌，留空表示端点不需要鉴权
+bearer_token = ""
 
 [agent]
 # 一轮对话里最多执行的动作步数
@@ -71,3 +73,20 @@ enabled = false
 url = "http://127.0.0.1:8768"
 # 在 Maigo 里使用的分支标识
 branch_id = "maicraft"
+# 本 agent 的记忆在 Maigo 里的可见范围，可选: public, group, private
+visibility = "group"
+
+[server_bot]
+# 非直播时段服务端模式的参数（行为尚未接入）
+# 服务端模式下轮询状态的间隔秒数
+poll_interval_seconds = 60
+# 在线状态抖动要连续几次才认定的次数
+presence_debounce = 2
+# 计划唤醒时刻最多允许多大的偏差分钟数
+max_wake_offset_minutes = 5
+# 接管时等上一个 agent 交出的最长分钟数
+handover_wait_minutes = 10
+# 安静时段空闲多少分钟后主动重新规划
+quiet_idle_replan_minutes = 60
+# 安静时段连续多少轮没有实际动作后停下
+quiet_max_empty_turns = 3

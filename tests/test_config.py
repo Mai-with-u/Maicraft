@@ -93,10 +93,88 @@ def template_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
+# 0.4.0 格式的完整配置样本（0.5.0 之前的模板内容），用来验证 0.4.0 → 0.5.0 的升级
+TEMPLATE_040 = """\
+# Maicraft配置模板
+
+# 文件元数据
+
+[meta]
+# 配置结构版本（只读，由升级流程自动推进）
+version = "0.4.0"
+
+[logging]
+# 是否写日志文件
+enabled = true
+# 文件里每行是纯文本（text）还是一个 JSON 对象（jsonl）
+format = "text"
+# 日志目录，相对运行目录
+directory = "logs"
+# 写进文件的最低级别
+level = "INFO"
+# 控制台的最低级别
+console_level = "INFO"
+# 单个文件多大时轮转
+rotation = "10 MB"
+# 轮转出的旧文件保留多久
+retention = "7 days"
+# 轮转出的旧文件的压缩格式
+compression = "zip"
+
+[llm]
+# 模型名称
+model = "gpt-4o-mini"
+# API密钥
+api_key = ""
+# API基础URL，留空使用服务方默认地址
+base_url = ""
+# 温度参数，越高越发散
+temperature = 0.2
+# 单次回复的最大token数
+max_tokens = 4096
+# 模型能不能看图；false 时 mod 发来的画面只把旁边的文字给模型
+supports_vision = false
+# 单次模型请求的超时秒数
+request_timeout_s = 120.0
+
+[mod]
+# mod 的 MCP 端点地址
+url = "http://127.0.0.1:8766/mcp"
+# 事件长轮询的单次等待毫秒数
+events_wait_ms = 25000
+
+[agent]
+# 一轮对话里最多执行的动作步数
+max_steps_per_turn = 30
+# 空闲多少分钟后主动叫醒模型；0 表示不主动叫醒
+idle_replan_minutes = 10
+# 连续多少轮没有实际动作后停下
+max_empty_turns = 3
+# 长期目标，原样放进提示词
+long_term_goal = ""
+# 提示词里保留最近几条动作结果
+keep_recent_results = 6
+
+[chat]
+# 除角色名之外还接受哪些称呼
+mention_names = []
+# 把相邻消息合并处理的等待毫秒数
+batch_window_ms = 2000
+
+[maigo]
+# 是否启用 Maigo 对接
+enabled = false
+# Maigo 服务地址
+url = "http://127.0.0.1:8768"
+# 在 Maigo 里使用的分支标识
+branch_id = "maicraft"
+"""
+
+
 def test_defaults_from_template(template_dir):
     config = load_config()
 
-    assert config.meta.version == "0.4.0"
+    assert config.meta.version == "0.5.0"
     assert config.llm.model == "gpt-4o-mini"
     assert config.llm.api_key == ""
     assert config.llm.temperature == 0.2
@@ -105,6 +183,8 @@ def test_defaults_from_template(template_dir):
     assert config.llm.request_timeout_s == 120.0
     assert config.mod.url == "http://127.0.0.1:8766/mcp"
     assert config.mod.events_wait_ms == 25000
+    assert config.mod.bearer_token == ""
+    assert config.agent.max_steps_per_turn == 30
     assert config.agent.max_steps_per_turn == 30
     assert config.agent.idle_replan_minutes == 10
     assert config.agent.max_empty_turns == 3
@@ -115,6 +195,13 @@ def test_defaults_from_template(template_dir):
     assert config.maigo.enabled is False
     assert config.maigo.url == "http://127.0.0.1:8768"
     assert config.maigo.branch_id == "maicraft"
+    assert config.maigo.visibility == "group"
+    assert config.server_bot.poll_interval_seconds == 60
+    assert config.server_bot.presence_debounce == 2
+    assert config.server_bot.max_wake_offset_minutes == 5
+    assert config.server_bot.handover_wait_minutes == 10
+    assert config.server_bot.quiet_idle_replan_minutes == 60
+    assert config.server_bot.quiet_max_empty_turns == 3
     # 没有配置文件时会从模板创建
     assert (template_dir / "config.toml").exists()
     assert not (template_dir / "config.toml.backup").exists()
@@ -170,7 +257,12 @@ level = "DEBUG"
     with open(template_dir / "config.toml", "rb") as f:
         data = tomllib.load(f)
     assert data["chat"] == {"mention_names": [], "batch_window_ms": 2000}
-    assert data["maigo"] == {"enabled": False, "url": "http://127.0.0.1:8768", "branch_id": "maicraft"}
+    assert data["maigo"] == {
+        "enabled": False,
+        "url": "http://127.0.0.1:8768",
+        "branch_id": "maicraft",
+        "visibility": "group",
+    }
     assert data["llm"]["supports_vision"] is False
     assert data["llm"]["request_timeout_s"] == 120.0
     # 用户值被保留，版本号跟随模板
@@ -179,12 +271,12 @@ level = "DEBUG"
     assert config.llm.temperature == 0.7
     assert config.llm.max_tokens == 1024
     assert config.logging.level == "DEBUG"
-    assert config.meta.version == "0.4.0"
-    assert data["meta"]["version"] == "0.4.0"
+    assert config.meta.version == "0.5.0"
+    assert data["meta"]["version"] == "0.5.0"
 
 
 def test_upgrade_from_030_template_keeps_user_values(template_dir):
-    """0.3.0 格式的完整旧配置升级到 0.4.0：[inner] 和旧的 [logging] 字段被去掉，
+    """0.3.0 格式的完整旧配置升级到当前模板版本：[inner] 和旧的 [logging] 字段被去掉，
     新的 [meta] 和 [logging] 字段补上，同名键上用户已有的值保留，原文件留备份。"""
     old_config = (
         TEMPLATE_030.replace('level = "INFO"', 'level = "DEBUG"')
@@ -204,7 +296,7 @@ def test_upgrade_from_030_template_keeps_user_values(template_dir):
         assert old_field not in text, f"旧的日志字段 {old_field} 被去掉"
     with open(template_dir / "config.toml", "rb") as f:
         data = tomllib.load(f)
-    assert data["meta"] == {"version": "0.4.0"}
+    assert data["meta"] == {"version": "0.5.0"}
     assert data["logging"] == {
         "enabled": True,
         "format": "text",
@@ -219,7 +311,7 @@ def test_upgrade_from_030_template_keeps_user_values(template_dir):
     assert config.logging.rotation == "5 MB"
     assert config.logging.retention == "3 days"
     assert config.llm.api_key == "sk-user-key"
-    assert config.meta.version == "0.4.0"
+    assert config.meta.version == "0.5.0"
 
 
 def test_upgrade_log_does_not_leak_secret_values(template_dir, monkeypatch):
@@ -270,7 +362,7 @@ def test_explicit_path_is_used(tmp_path):
     config = load_config(config_path)
 
     assert config_path.exists()
-    assert config.meta.version == "0.4.0"
+    assert config.meta.version == "0.5.0"
 
 
 def test_missing_template_reports_a_readable_error(tmp_path, monkeypatch):
@@ -326,7 +418,7 @@ level = "DEBUG"
         config = load_config()
 
         joined = "\n".join(recording.messages)
-        assert "旧配置读不到格式版本，按模板升级到 0.4.0" in joined, "版本号读不出时用单独的提示语"
+        assert "旧配置读不到格式版本，按模板升级到 0.5.0" in joined, "版本号读不出时用单独的提示语"
         assert "检测到模板版本更新" not in joined, "没有 None 被拼进版本对比的提示语"
         recording.messages.clear()
 
@@ -334,7 +426,7 @@ level = "DEBUG"
         assert (template_dir / "config.toml.backup").exists(), "升级前留备份"
         text = (template_dir / "config.toml").read_text(encoding="utf-8")
         assert "[bot]" not in text, "模板里没有的段被去掉"
-        assert config.meta.version == "0.4.0"
+        assert config.meta.version == "0.5.0"
         assert config.llm.model == "gpt-4o"
         assert config.llm.api_key == "sk-user-key"
         assert config.llm.temperature == 0.7
@@ -371,3 +463,86 @@ def test_main_prints_chinese_config_error_and_exits_nonzero(tmp_path, monkeypatc
 
     err = capsys.readouterr().err
     assert "config-template.toml" in err
+
+
+def test_upgrade_from_040_template_fills_new_keys(template_dir):
+    """0.4.0 配置升级到 0.5.0：补上 bearer_token、maigo.visibility 和 [server_bot] 段，
+    用户已有的值保留，原文件留备份。"""
+    old_config = TEMPLATE_040.replace('api_key = ""', 'api_key = "sk-user-key"').replace(
+        'branch_id = "maicraft"', 'branch_id = "my-branch"'
+    )
+    (template_dir / "config.toml").write_text(old_config, encoding="utf-8")
+
+    config = load_config()
+
+    assert isinstance(config, MaicraftConfig)
+    assert (template_dir / "config.toml.backup").exists(), "升级前留备份"
+    assert config.meta.version == "0.5.0"
+    with open(template_dir / "config.toml", "rb") as f:
+        data = tomllib.load(f)
+    assert data["meta"]["version"] == "0.5.0"
+    # 0.5.0 的新键都是模板默认值
+    assert data["mod"]["bearer_token"] == ""
+    assert data["maigo"]["visibility"] == "group"
+    assert data["server_bot"] == {
+        "poll_interval_seconds": 60,
+        "presence_debounce": 2,
+        "max_wake_offset_minutes": 5,
+        "handover_wait_minutes": 10,
+        "quiet_idle_replan_minutes": 60,
+        "quiet_max_empty_turns": 3,
+    }
+    # 用户已有的值保留
+    assert config.llm.api_key == "sk-user-key"
+    assert config.maigo.branch_id == "my-branch"
+    assert config.mod.url == "http://127.0.0.1:8766/mcp"
+
+
+def test_server_bot_section_defaults_when_missing(template_dir):
+    """0.5.0 配置缺 [server_bot] 段和缺新键：不做升级（模板版本相同），校验时补默认值。"""
+    config_text = """\
+[meta]
+version = "0.5.0"
+
+[mod]
+url = "http://127.0.0.1:9999/mcp"
+
+[maigo]
+branch_id = "my-branch"
+"""
+    (template_dir / "config.toml").write_text(config_text, encoding="utf-8")
+
+    config = load_config()
+
+    assert not (template_dir / "config.toml.backup").exists(), "模板版本相同时不升级"
+    assert config.mod.url == "http://127.0.0.1:9999/mcp"
+    assert config.mod.bearer_token == ""
+    assert config.maigo.visibility == "group"
+    assert config.server_bot.poll_interval_seconds == 60
+    assert config.server_bot.presence_debounce == 2
+    assert config.server_bot.max_wake_offset_minutes == 5
+    assert config.server_bot.handover_wait_minutes == 10
+    assert config.server_bot.quiet_idle_replan_minutes == 60
+    assert config.server_bot.quiet_max_empty_turns == 3
+
+
+def test_new_keys_fail_validation_on_bad_values():
+    """新键的校验：server_bot 各项要正整数，visibility 只收三个枚举值，bearer_token 要是字符串。"""
+    base = MaicraftConfig.model_validate({})
+    assert base.server_bot.poll_interval_seconds == 60
+
+    for field, bad_value in (
+        ("poll_interval_seconds", 0),
+        ("presence_debounce", -1),
+        ("max_wake_offset_minutes", 0),
+        ("handover_wait_minutes", 0),
+        ("quiet_idle_replan_minutes", -5),
+        ("quiet_max_empty_turns", 0),
+    ):
+        with pytest.raises(ValidationError):
+            MaicraftConfig.model_validate({"server_bot": {field: bad_value}})
+
+    with pytest.raises(ValidationError):
+        MaicraftConfig.model_validate({"maigo": {"visibility": "everyone"}})
+    with pytest.raises(ValidationError):
+        MaicraftConfig.model_validate({"mod": {"bearer_token": 12345}})

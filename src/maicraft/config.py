@@ -22,7 +22,7 @@ class MetaConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    version: str = Field(default="0.4.0", description="配置格式的版本，只用来和模板比较")
+    version: str = Field(default="0.5.0", description="配置格式的版本，只用来和模板比较")
 
 
 class LoggingConfig(BaseModel):
@@ -68,6 +68,7 @@ class ModConfig(BaseModel):
 
     url: str = Field(default="http://127.0.0.1:8766/mcp", description="mod 的 MCP 端点地址")
     events_wait_ms: int = Field(default=25000, ge=1000, le=55000, description="事件长轮询的单次等待毫秒数")
+    bearer_token: str = Field(default="", description="访问 mod 端点用的 Bearer 令牌；留空表示端点不需要鉴权")
 
 
 class AgentConfig(BaseModel):
@@ -101,6 +102,22 @@ class MaigoConfig(BaseModel):
     enabled: bool = Field(default=False, description="是否启用 Maigo 对接")
     url: str = Field(default="http://127.0.0.1:8768", description="Maigo 服务地址")
     branch_id: str = Field(default="maicraft", description="在 Maigo 里使用的分支标识")
+    visibility: Literal["public", "group", "private"] = Field(
+        default="group", description="本 agent 的记忆在 Maigo 里的可见范围"
+    )
+
+
+class ServerBotConfig(BaseModel):
+    """非直播时段服务端模式的参数配置模型（本版本只做配置，行为尚未接入）"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    poll_interval_seconds: int = Field(default=60, ge=1, description="服务端模式下轮询状态的间隔秒数")
+    presence_debounce: int = Field(default=2, ge=1, description="在线状态抖动要连续几次才认定的次数")
+    max_wake_offset_minutes: int = Field(default=5, ge=1, description="计划唤醒时刻最多允许多大的偏差分钟数")
+    handover_wait_minutes: int = Field(default=10, ge=1, description="接管时等上一个 agent 交出的最长分钟数")
+    quiet_idle_replan_minutes: int = Field(default=60, ge=1, description="安静时段空闲多少分钟后主动重新规划")
+    quiet_max_empty_turns: int = Field(default=3, ge=1, description="安静时段连续多少轮没有实际动作后停下")
 
 
 class MaicraftConfig(BaseModel):
@@ -115,6 +132,7 @@ class MaicraftConfig(BaseModel):
     agent: AgentConfig = Field(default_factory=AgentConfig, description="agent行为配置")
     chat: ChatConfig = Field(default_factory=ChatConfig, description="聊天配置")
     maigo: MaigoConfig = Field(default_factory=MaigoConfig, description="Maigo对接配置")
+    server_bot: ServerBotConfig = Field(default_factory=ServerBotConfig, description="服务端模式参数配置")
 
 
 def template_path() -> Path:
