@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Awaitable, Callable
 from enum import Enum
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any, Protocol
 
 from maicraft.config import MaicraftConfig
 from maicraft.openai_client.llm_request import LLMClient
+from maicraft.storage import LocalStore
 from maicraft.utils.logger import get_logger
 
 from ..mod_client import ModUnavailable
@@ -42,7 +44,7 @@ from .mod_protocol import (
     goal_run_of,
 )
 from .notes import Notes
-from .presence import PresenceTracker, online_player_names_of, player_name_of
+from .presence import PresenceTracker, online_player_names_of, online_players_of, player_name_of, player_uuid_of
 from .skills import SkillCatalog
 from .wake_queue import WakeQueue
 from .wake_rules import body_event as body_event_rule
@@ -116,6 +118,7 @@ class Agent:
         mod: ModEndpoint,
         memory: MemoryService,
         notes: Notes,
+        store: LocalStore | None = None,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -130,6 +133,8 @@ class Agent:
         self._mod = mod
         self._memory = memory
         self._notes = notes
+        # 本地 SQLite 存储；打不开时是 None，活动记录与玩家名册这次不落库
+        self._local_store = store
         self._clock: Callable[[], float] = clock if clock is not None else self._loop_time_s
         self._sleep = sleep
 
@@ -188,6 +193,87 @@ class Agent:
         # 连接重试退避的档位：探测失败与"探测成功、准备失败"共用，准备成功后归零
         self._connect_failures = 0
 
+    def _now_ms(self) -> int:
+        return int(self._clock() * 1000)
+
+    def _write_store(self, description: str, action: Callable[[LocalStore], None]) -> None:
+        """往本地库写一条活动记录；没有库（打不开降级）就跳过，写坏了只记日志不惊动主循环。"""
+        if self._local_store is None:
+            return
+        try:
+            action(self._local_store)
+        except sqlite3.Error as exc:
+            logger.warning(f"写本地库失败（{description}）：{type(exc).__name__}: {exc}")
+
+    def _remember_players_online(self, scene_data: dict[str, Any]) -> None:
+        """把 scene 里的在线玩家记进名册：现名、首见与末见机械维护。"""
+        seen = online_players_of(scene_data)
+        if not seen:
+            return
+        now_ms = self._now_ms()
+        self._write_store(
+            "玩家名册",
+            lambda store: [store.record_player_seen(name, now_ms, uuid=uuid or None) for name, uuid in seen],
+        )
+
+    def _remember_player_seen(self, name: str, uuid: str) -> None:
+        """玩家进出时记一次见到：维护现名、曾用名、首见与末见。"""
+        if not name:
+            return
+        now_ms = self._now_ms()
+        self._write_store("玩家名册", lambda store: store.record_player_seen(name, now_ms, uuid=uuid or None))
+
+    def _record_chat(
+        self, direction: str, *, sender: str = "", sender_id: str = "", text: str = "", private: bool = False
+    ) -> None:
+        """一条聊天原话落活动记录：in 是别人说的，out 是角色说的。"""
+        now_ms = self._now_ms()
+        self._write_store(
+            "聊天记录",
+            lambda store: store.record_chat(direction, sender, sender_id, text, private, now_ms),
+        )
+
+    def _record_goal_start(self, run: GoalRun, *, instant: bool = False) -> None:
+        """目标下达落一行开始；当场结束的目标再补结束列，聊天目标不记（聊天已有记录）。"""
+        if run.ability.endswith(":chat") or run.ability.endswith(":chat_public") or run.ability == "chat":
+            return
+        started_ms = self._now_ms()
+        self._write_store(
+            "目标记录",
+            lambda store: store.record_goal_start(run.goal_id, run.ability, run.purpose, started_ms),
+        )
+        if instant:
+            self._record_goal_end(run)
+
+    def _record_goal_end(self, run: GoalRun, *, status: str = "", summary: str = "") -> None:
+        """目标结束给最近一行的起止行补上结束时刻与结果。"""
+        result = run.result if isinstance(run.result, dict) else {}
+        clean_status = status or str(result.get("status") or "")
+        clean_summary = summary or str(run.summary or "")
+        ended_ms = self._now_ms()
+        self._write_store(
+            "目标记录",
+            lambda store: store.record_goal_end(run.goal_id, ended_ms, clean_status, clean_summary),
+        )
+
+    def _record_usage(self, response: dict[str, Any]) -> None:
+        """一次模型调用的用量落活动记录；回复里没带用量就不记。"""
+        usage = response.get("usage")
+        if not isinstance(usage, dict):
+            return
+        model = str(response.get("model") or "")
+        now_ms = self._now_ms()
+        self._write_store(
+            "模型用量",
+            lambda store: store.record_usage(
+                model,
+                int(usage.get("prompt_tokens") or 0),
+                int(usage.get("completion_tokens") or 0),
+                int(usage.get("total_tokens") or 0),
+                now_ms,
+            ),
+        )
+
     # ----- 运行 -----
 
     def stop(self) -> None:
@@ -220,6 +306,7 @@ class Agent:
             logger.warning("上线后读场景没有拿到回复，在线玩家名单等事件与定时复核再补")
             return
         names = online_player_names_of(reply.data)
+        self._remember_players_online(reply.data)
         self._presence.reset(names)
         if not names:
             self._set_quiet(True)
@@ -580,8 +667,12 @@ class Agent:
         return "\n\n".join(sections)
 
     async def _memory_text(self) -> str:
+        current_world = self._world.current
         try:
-            context = await self._memory.context()
+            context = await self._memory.context(
+                presence_names=self._presence.player_names,
+                save_id=current_world.id if current_world is not None else "",
+            )
         except Exception as exc:  # noqa: BLE001 - 记忆服务取不到时这一轮不带背景
             logger.warning(f"取记忆背景失败，本轮不带：{type(exc).__name__}: {exc}")
             return ""
@@ -656,6 +747,7 @@ class Agent:
             if response.get("success"):
                 # 下一次模型调用成功后，重叫醒的间隔归零
                 self._replay_delay_s = REPLAY_BASE_DELAY_S
+                self._record_usage(response)
                 return response
             error_kind = str(response.get("error_kind") or "unknown")
             if error_kind == "transient" and retries < len(LLM_RETRY_DELAYS_S):
@@ -728,6 +820,14 @@ class Agent:
             return self._disconnect_notice()
         if reply.error_code == NO_REPLY:
             return self._disconnect_notice()
+        if reply.ok and self._is_outgoing_chat(arguments):
+            goal = arguments["goal"]
+            parameters = goal.get("parameters")
+            self._record_chat(
+                "out",
+                text=str(parameters.get("message") or ""),
+                private=bool(goal.get("target")),
+            )
         self._after_execute(reply)
         return self._reply_content(reply, EXECUTE, arguments, call_id)
 
@@ -738,6 +838,19 @@ class Agent:
         if not isinstance(goal, dict) or str(goal.get("ability") or "") not in ("chat", "maicraft:chat"):
             return False
         if goal.get("target"):
+            return False
+        parameters = goal.get("parameters")
+        message = str(parameters.get("message") or "") if isinstance(parameters, dict) else ""
+        return bool(message) and not message.startswith("/")
+
+    @staticmethod
+    def _is_outgoing_chat(arguments: dict[str, Any]) -> bool:
+        """是不是"让角色在游戏里说话"的 execute：能力是 chat，message 不以 / 开头（游戏命令不算说话）。"""
+        goal = arguments.get("goal")
+        if not isinstance(goal, dict):
+            return False
+        ability = str(goal.get("ability") or "")
+        if ability != "chat" and not ability.endswith(":chat"):
             return False
         parameters = goal.get("parameters")
         message = str(parameters.get("message") or "") if isinstance(parameters, dict) else ""
@@ -754,6 +867,8 @@ class Agent:
                 pieces.append(f"第 {index} 句没有送达，后面的 {len(chunks) - index} 句也没有发：现在连不上游戏。")
                 break
             self._after_execute(reply)
+            if reply.ok:
+                self._record_chat("out", text=chunk, private=False)
             pieces.append(f"第 {index} 句：{json_text(reply.raw)}")
             if not reply.ok:
                 pieces.append(f"第 {index} 句没有发出去，后面的句子不再发。")
@@ -779,7 +894,9 @@ class Agent:
             return
         if run.finished:
             self._registry.remember_finished(run)
+            self._record_goal_start(run, instant=True)
         else:
+            self._record_goal_start(run)
             self._goal_watch.track(run)
 
     def _after_goal_call(self, reply: ModReply) -> None:
@@ -836,6 +953,7 @@ class Agent:
             return
         if run.finished:
             self._registry.settle_finished(run)
+            self._record_goal_end(run)
             self._wake_queue.push_wake(goal_finished_rule(run, self_brief).message)
             await self._report_milestone(run)
             self._notify()
@@ -855,6 +973,7 @@ class Agent:
 
     async def _on_goal_gone(self, goal_id: int, reason: str) -> None:
         self._registry.mark_gone(goal_id, reason)
+        self._write_store("目标记录", lambda store: store.record_goal_end(goal_id, self._now_ms(), "gone", reason))
         self._wake_queue.push_carry(goal_gone_rule(goal_id, reason).message)
 
     async def _on_decision_asked(self, run: GoalRun) -> None:
@@ -884,6 +1003,7 @@ class Agent:
         name = player_name_of(event)
         if name and self._presence.joined(name) and self._quiet:
             self._set_quiet(False)
+        self._remember_player_seen(name, player_uuid_of(event))
         decision = player_joined_rule(name or "（事件里没写名字）")
         self._wake_queue.push_wake(decision.message)
         self._notify()
@@ -893,6 +1013,7 @@ class Agent:
         name = player_name_of(event)
         if name and self._presence.left(name):
             self._set_quiet(True)
+        self._remember_player_seen(name, player_uuid_of(event))
         decision = player_left_rule(name or "（事件里没写名字）")
         self._wake_queue.push_carry(decision.message)
 
@@ -919,6 +1040,7 @@ class Agent:
                 continue
             names = online_player_names_of(reply.data)
             if names:
+                self._remember_players_online(reply.data)
                 self._presence.reset(names)
             elif self._presence.empty_recheck():
                 self._set_quiet(True)
@@ -953,6 +1075,9 @@ class Agent:
                     message = ChatMessage.from_event(event)
                 except (KeyError, TypeError, ValueError):
                     continue
+                self._record_chat(
+                    "in", sender=message.sender, sender_id=message.sender_id, text=message.text, private=message.private
+                )
                 self._chat_filter.add(message)
             if read.page.events:
                 self._notify()

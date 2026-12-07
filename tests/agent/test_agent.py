@@ -50,7 +50,7 @@ def make_config(**agent_overrides: Any) -> MaicraftConfig:
 class _NoMemory:
     """什么都不做的记忆服务替身。"""
 
-    async def context(self) -> Any:
+    async def context(self, **_kwargs: Any) -> Any:
         class _Empty:
             stable_brief = ""
             live_context = ""
@@ -59,9 +59,6 @@ class _NoMemory:
 
     async def report_event(self, *args: Any, **kwargs: Any) -> None:
         return None
-
-    async def recall(self, query: str) -> list[str]:
-        return []
 
 
 class Harness:
@@ -75,6 +72,7 @@ class Harness:
         mod: FakeMod | None = None,
         config: MaicraftConfig | None = None,
         call: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
+        store: Any | None = None,
     ) -> None:
         self.clock = ManualClock()
         self.sleep_calls: list[float] = []
@@ -83,6 +81,7 @@ class Harness:
         self.config = config or make_config()
         self.endpoint = FakeModEndpoint(self.mod)
         self.notes = Notes(tmp_path / "notes")
+        self.store = store
         if call is None:
 
             async def call(name: str, arguments: dict[str, Any]) -> Any:
@@ -102,10 +101,17 @@ class Harness:
             mod=self.endpoint,
             memory=_NoMemory(),  # type: ignore[arg-type]
             notes=self.notes,
+            store=store,
             clock=self.clock,
             sleep=sleep,
         )
         self._task: asyncio.Task[None] | None = None
+
+    def store_rows(self, table: str) -> list[Any]:
+        """本地库某张表的所有行（带 store 注入的测试用）；没注入时是空表。"""
+        if self.store is None:
+            return []
+        return self.store.query(f"SELECT * FROM {table}")
 
     def start(self) -> None:
         self._task = asyncio.create_task(self.agent.run())

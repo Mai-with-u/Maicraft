@@ -70,15 +70,30 @@ def player_name_of(event: dict[str, Any]) -> str:
 
 def online_player_names_of(scene_data: dict[str, Any]) -> list[str]:
     """observe(what=scene) 回复里的在线玩家名（不含角色自己）；字段缺失或为空时是空表。"""
+    return [name for name, _uuid in online_players_of(scene_data)]
+
+
+def online_players_of(scene_data: dict[str, Any]) -> list[tuple[str, str]]:
+    """observe(what=scene) 回复里的在线玩家（名字、UUID），不含角色自己；UUID 没报就空串。"""
     players = scene_data.get("online_players")
     if not isinstance(players, list):
         return []
-    names: list[str] = []
+    seen: list[tuple[str, str]] = []
     for item in players:
         if isinstance(item, dict):
             name = str(item.get("name") or "").strip()
+            uuid = str(item.get("uuid") or "").strip()
         else:
             name = str(item).strip()
+            uuid = ""
         if name:
-            names.append(name)
-    return names
+            seen.append((name, uuid))
+    return seen
+
+
+def player_uuid_of(event: dict[str, Any]) -> str:
+    """player_joined / player_left 事件里的玩家 UUID；事件没写就空串。"""
+    player = event.get("player")
+    if not isinstance(player, dict):
+        return ""
+    return str(player.get("uuid") or "").strip()
