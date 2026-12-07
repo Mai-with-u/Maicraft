@@ -695,3 +695,77 @@ class FakeControlHttp:
         if (method, path) not in self.replies:
             raise RuntimeError(f"假 HTTP 层没有为 {method} {path} 准备回复")
         return self.replies[(method, path)]
+
+
+def control_status_snapshot(state: str, guardrail: dict[str, Any] | None = None) -> str:
+    """造一份 /control/status 的 200 响应体：state 是大写枚举名，guardrail 缺省为空对象（不限时段）。"""
+    return json.dumps({"ok": True, "data": {"state": state, "guardrail": guardrail if guardrail is not None else {}}})
+
+
+def control_error(status_code: int, code: str, message: str) -> str:
+    """造一份 /control 路由层的错误响应体。"""
+    return json.dumps({"ok": False, "error": {"code": code, "message": message}})
+
+
+class ScriptedControlHttp(FakeControlHttp):
+    """按次序变化的控制接口假件：同一（method, path）的回复按 script 的入队次序取用，用完停在最后一个。
+
+    /control/status 在一次运行里会读到不同状态、wake 会先拒后成，固定回复不够用；
+    没入队过的（method, path）仍按 FakeControlHttp 的固定 replies 处理。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._scripted: dict[tuple[str, str], list[tuple[int, str]]] = {}
+
+    def script(self, method: str, path: str, status_code: int, text: str) -> None:
+        self._scripted.setdefault((method, path), []).append((status_code, text))
+
+    async def send(
+        self, method: str, url: str, json_body: dict[str, Any] | None, headers: dict[str, str]
+    ) -> tuple[int, str]:
+        self.requests.append((method, url, json_body, dict(headers)))
+        if self.send_error is not None:
+            raise self.send_error
+        path = url.split("://", 1)[-1]
+        path = path[path.index("/") :] if "/" in path else "/"
+        scripted = self._scripted.get((method, path))
+        if scripted:
+            status_code, text = scripted.pop(0) if len(scripted) > 1 else scripted[0]
+            return status_code, text
+        fixed = self.replies.get((method, path))
+        if fixed is None:
+            raise RuntimeError(f"假 HTTP 层没有为 {method} {path} 准备回复")
+        return fixed
+
+
+class FakeOnlineAgent:
+    """顶替 Supervisor 手里的 agent：上线会话的开始与停止都有记录，run 挂住直到被 stop 或取消。
+
+    quiet 由测试直接赋值，用来扮演 agent 在有人在/没人在两档之间的切换。
+    """
+
+    def __init__(self) -> None:
+        self.begins = 0
+        self.stops = 0
+        self.quiet = False
+        self.run_error: Exception | None = None
+        self.entered_run = asyncio.Event()
+        self._stop_requested = asyncio.Event()
+
+    async def begin_online_session(self) -> None:
+        self.begins += 1
+
+    async def run(self) -> None:
+        self.entered_run.set()
+        await self._stop_requested.wait()
+        if self.run_error is not None:
+            raise self.run_error
+
+    def stop(self) -> None:
+        self.stops += 1
+        self._stop_requested.set()
+
+    @property
+    def is_quiet(self) -> bool:
+        return self.quiet
