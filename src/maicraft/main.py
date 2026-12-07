@@ -161,7 +161,7 @@ def run_check(config: MaicraftConfig) -> int:
     """连一次 mod 打印概况后退出；连不上时把原因写进标准错误。"""
 
     async def check_once() -> str:
-        mod = ModClient(config.mod.url)
+        mod = ModClient(config.mod.url, bearer_token=config.mod.bearer_token)
         try:
             return await check_mod(mod)
         finally:
@@ -179,7 +179,7 @@ def run_resident(config: MaicraftConfig) -> int:
     """常驻运行主循环；Ctrl+C 时关掉与 mod 的连接后安静退出。"""
 
     async def run_and_close() -> None:
-        mod = ModClient(config.mod.url)
+        mod = ModClient(config.mod.url, bearer_token=config.mod.bearer_token)
         agent = build_agent(config, mod)
         try:
             await agent.run()

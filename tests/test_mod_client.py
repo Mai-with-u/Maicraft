@@ -1,11 +1,14 @@
 import asyncio
 from collections.abc import Callable
+from typing import Any
 
 import mcp_types
 import pytest
 from fastmcp import Client
+from fastmcp.client.auth.bearer import BearerAuth
+from fastmcp.client.transports.http import StreamableHttpTransport
 
-from maicraft.mod_client import ModClient, ModUnavailable
+from maicraft.mod_client import DEFAULT_URL, ModClient, ModUnavailable
 from tests import fakes
 from tests.fakes import SKILL_TEXT, SKILL_URI, TOOL_NAMES, FakeModClient, error_envelope, ok_envelope
 
@@ -213,3 +216,39 @@ async def test_real_fastmcp_client_talks_to_an_in_process_server():
     assert [content.text for content in contents] == [SKILL_TEXT]
     assert described["protocol_version"] == "2025-11-25"
     assert described["name"] == "fake-maicraft"
+
+
+class RecordingBuildClient(ModClient):
+    """把 _build_client 造出的客户端记下来的 ModClient，用来断言传输层带的鉴权参数。"""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.built: Client | None = None
+
+    def _build_client(self) -> Client:
+        self.built = super()._build_client()
+        return self.built
+
+
+async def test_empty_bearer_token_leaves_transport_without_auth():
+    mod = RecordingBuildClient(DEFAULT_URL)
+
+    mod._build_client()
+
+    assert mod.built is not None
+    transport = mod.built.transport
+    assert isinstance(transport, StreamableHttpTransport)
+    assert transport.auth is None, "令牌为空时不带鉴权"
+
+
+async def test_bearer_token_is_passed_to_transport_as_bearer_auth():
+    mod = RecordingBuildClient(DEFAULT_URL, bearer_token="secret-token")
+
+    mod._build_client()
+
+    assert mod.built is not None
+    transport = mod.built.transport
+    assert isinstance(transport, StreamableHttpTransport)
+    auth = transport.auth
+    assert isinstance(auth, BearerAuth)
+    assert auth.token.get_secret_value() == "secret-token"

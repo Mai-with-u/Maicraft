@@ -64,11 +64,13 @@ class ModClient:
         self,
         url: str = DEFAULT_URL,
         *,
+        bearer_token: str = "",
         request_timeout_s: float = 30.0,
         connect_timeout_s: float = 10.0,
         client_factory: ClientFactory | None = None,
     ) -> None:
         self.url = url
+        self.bearer_token = bearer_token
         self.request_timeout_s = request_timeout_s
         self.connect_timeout_s = connect_timeout_s
         self._client_factory = client_factory or self._build_client
@@ -87,8 +89,10 @@ class ModClient:
         return self._last_error
 
     def _build_client(self) -> Client:
+        # 令牌为空时不带鉴权，行为与未配置令牌时完全一致
+        transport = StreamableHttpTransport(self.url, auth=self.bearer_token or None)
         return Client(
-            StreamableHttpTransport(self.url),
+            transport,
             name="maicraft",
             mode="legacy",
             timeout=self.request_timeout_s,
