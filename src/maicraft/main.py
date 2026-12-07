@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import signal
 import sys
+from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -24,15 +26,19 @@ from maicraft.agent.mod_protocol import (
 from maicraft.agent.notes import Notes
 from maicraft.agent.skills import SkillCatalog
 from maicraft.config import ConfigValidationError, MaicraftConfig, load_config
+from maicraft.control_client import ControlClient, control_base_url
 from maicraft.mod_client import ModClient, ModUnavailable
 from maicraft.openai_client.llm_request import LLMClient
 from maicraft.openai_client.modelconfig import ModelConfig
+from maicraft.supervisor import Supervisor
 from maicraft.utils.logger import configure_from_config, get_logger
 
 logger = get_logger("Main")
 
 # Ctrl+C 退出的进程退出码：128 加上 SIGINT 的信号号 2，与常见 Unix 约定一致。
 INTERRUPT_EXIT_CODE = 130
+# 收到退出信号后等优雅下线的时限：超过就再取消一次，强制退出。
+GRACEFUL_EXIT_TIMEOUT_S = 20.0
 
 
 def build_call(mod: ModClient) -> McpCall:
@@ -176,18 +182,46 @@ def run_check(config: MaicraftConfig) -> int:
 
 
 def run_resident(config: MaicraftConfig) -> int:
-    """常驻运行主循环；Ctrl+C 时关掉与 mod 的连接后安静退出。"""
+    """常驻运行：生命周期主循环管上线与下线；Ctrl+C 与 SIGTERM 先优雅下线再退出。"""
 
     async def run_and_close() -> None:
         mod = ModClient(config.mod.url, bearer_token=config.mod.bearer_token)
+        control = ControlClient(control_base_url(config.mod.url), bearer_token=config.mod.bearer_token)
         agent = build_agent(config, mod)
+        supervisor = Supervisor(config, control=control, agent=agent)
+        runner = asyncio.create_task(supervisor.run())
+        _install_stop_handler(runner)
         try:
-            await agent.run()
+            try:
+                await runner
+            except asyncio.CancelledError:
+                # 退出信号打断了主循环：限时等它收尾（停 agent、请求 mod 优雅休眠），超时再取消强制退出
+                try:
+                    await asyncio.wait_for(asyncio.shield(runner), GRACEFUL_EXIT_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    logger.warning("优雅下线没有在时限内完成，强制退出")
+                    runner.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await runner
         finally:
             await mod.close()
+            await control.close()
 
     try:
         asyncio.run(run_and_close())
     except KeyboardInterrupt:
         return INTERRUPT_EXIT_CODE
     return 0
+
+
+def _install_stop_handler(runner: asyncio.Task[None]) -> None:
+    """退出信号（systemd 的 SIGTERM）转成取消主循环任务；Windows 没有事件循环信号机制时退回 signal.signal。"""
+
+    def request_stop() -> None:
+        runner.cancel()
+
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(signal.SIGTERM, request_stop)
+    except NotImplementedError:
+        signal.signal(signal.SIGTERM, lambda *_args: loop.call_soon_threadsafe(request_stop))

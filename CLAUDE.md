@@ -21,11 +21,15 @@ src/maicraft/
 ├── main.py                  # 命令行入口：解析参数（--config / --check / --version）、组装各模块、常驻主循环与自检
 ├── config.py                # 配置模型（pydantic）与配置文件加载：配置模板打在包里，不存在就从包内模板创建，模板更新时升级旧文件
 ├── mod_client.py            # 连接 MaiCraftMod 内嵌的 MCP 端点：握手、会话、超时、断线后重连
+├── control_client.py        # 连接 mod 的 /control 控制接口：查状态、请求唤醒与休眠，错误按可处置的情形分型
+├── guardrail.py             # mod 安全护栏里作息时段的读取与下一个唤醒时刻的计算
+├── supervisor.py            # 生命周期主循环：待命/在线—有人在/在线—没人在三态切换、作息唤醒、被顶接续、退出下线
 ├── agent/                   # 与 mod 打交道的协议层、状态层与事件跟踪
 │   ├── agent.py             # 主循环：读 mod 的事件，有必要时叫醒模型跑一轮，没事就挂着等
 │   ├── mod_protocol.py      # mod 五个工具的注册名、统一回复格式与目标运行状态，只在这里解读一次
 │   ├── wake_rules.py        # 叫醒规则：一种处境要不要叫醒模型、给模型看的那句话怎么写（纯函数）
 │   ├── wake_queue.py        # 唤醒队列：立刻叫醒的内容与下次顺带捎上的内容
+│   ├── presence.py          # 在线玩家名单：scene 全量读建名单，玩家进出事件维护，驱动两档空闲
 │   ├── chat_filter.py       # 公屏筛选与长话拆分：哪些公屏消息唤醒模型，超长发言怎么拆成几条发
 │   ├── event_stream.py      # 事件流长轮询的读取与游标管理（角色事件流和公屏事件流共用）
 │   ├── goal_watch.py        # 后台目标跟踪：盯本 agent 下达的目标何时需要处理
