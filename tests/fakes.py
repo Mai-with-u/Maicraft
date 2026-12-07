@@ -667,3 +667,31 @@ class FakeModEndpoint:
         if uri not in self.skill_uris:
             raise FileNotFoundError(f"没有这个资源：{uri}")
         return [mcp_types.TextResourceContents(uri=uri, text=self.skill_uris[uri])]
+
+
+class FakeControlHttp:
+    """顶替 ControlClient 的 HTTP 层：按剧本回状态码与响应体原文，记下每次请求。
+
+    replies 是（method, path）到（状态码, 响应体）的对照；send_error 给了就在发送时抛出，
+    用来模拟连接被拒绝和超时；requests 记下每次（method, url, json_body, headers），供断言。
+    """
+
+    def __init__(self) -> None:
+        self.replies: dict[tuple[str, str], tuple[int, str]] = {}
+        self.send_error: Exception | None = None
+        self.requests: list[tuple[str, str, dict[str, Any] | None, dict[str, str]]] = []
+
+    def reply(self, method: str, path: str, status_code: int, text: str) -> None:
+        self.replies[(method, path)] = (status_code, text)
+
+    async def send(
+        self, method: str, url: str, json_body: dict[str, Any] | None, headers: dict[str, str]
+    ) -> tuple[int, str]:
+        self.requests.append((method, url, json_body, dict(headers)))
+        if self.send_error is not None:
+            raise self.send_error
+        path = url.split("://", 1)[-1]
+        path = path[path.index("/") :] if "/" in path else "/"
+        if (method, path) not in self.replies:
+            raise RuntimeError(f"假 HTTP 层没有为 {method} {path} 准备回复")
+        return self.replies[(method, path)]
