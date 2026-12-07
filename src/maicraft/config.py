@@ -22,7 +22,7 @@ class MetaConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    version: str = Field(default="0.5.1", description="配置格式的版本，只用来和模板比较")
+    version: str = Field(default="0.5.0", description="配置格式的版本，只用来和模板比较")
 
 
 class LoggingConfig(BaseModel):
