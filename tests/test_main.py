@@ -108,12 +108,28 @@ async def test_call_wraps_unavailability_into_no_reply():
     assert reply.error_code == "no_reply"
 
 
-def test_build_memory_returns_disabled_service_even_when_enabled() -> None:
+def test_build_memory_returns_local_service_with_store() -> None:
+    import tempfile
+    from pathlib import Path
+
+    from maicraft.agent.memory_service import LocalMemoryService
+    from maicraft.storage import open_local_store
+
+    config = MaicraftConfig.model_validate({"maigo": {"enabled": True}})
+    with tempfile.TemporaryDirectory() as tmp:
+        store = open_local_store(Path(tmp) / "maicraft.db")
+        assert store is not None
+        memory = build_memory(config, store)
+        store.close()
+    assert isinstance(memory, LocalMemoryService)
+
+
+def test_build_memory_returns_disabled_service_when_store_unavailable() -> None:
     config = MaicraftConfig.model_validate({"maigo": {"enabled": True}})
 
-    memory = build_memory(config)
+    memory = build_memory(config, None)
 
-    # MaiGO 接入尚未实现：开着配置也只能给空实现，main 会另打警告日志
+    # 本地库打不开时退化成无记忆；MaiGO 接入尚未实现，开着配置也只按未启用
     assert isinstance(memory, DisabledMemoryService)
 
 
@@ -123,7 +139,7 @@ def test_build_agent_assembles_a_resident_agent() -> None:
 
     # Agent 默认时钟取事件循环时刻，构造要在事件循环里做（与 main 的常驻路径一致）
     async def build() -> object:
-        return build_agent(config, mod)
+        return build_agent(config, mod, None)
 
     agent = asyncio.run(build())
 

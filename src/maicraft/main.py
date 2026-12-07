@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from maicraft.agent.agent import Agent
-from maicraft.agent.memory_service import DisabledMemoryService, MemoryService
+from maicraft.agent.memory_service import DisabledMemoryService, LocalMemoryService, MemoryService
 from maicraft.agent.mod_protocol import (
     EVENTS,
     GOAL,
@@ -30,6 +30,7 @@ from maicraft.control_client import ControlClient, control_base_url
 from maicraft.mod_client import ModClient, ModUnavailable
 from maicraft.openai_client.llm_request import LLMClient
 from maicraft.openai_client.modelconfig import ModelConfig
+from maicraft.storage import LocalStore, open_local_store
 from maicraft.supervisor import Supervisor
 from maicraft.utils.logger import configure_from_config, get_logger
 
@@ -63,14 +64,16 @@ def build_call(mod: ModClient) -> McpCall:
     return call
 
 
-def build_memory(config: MaicraftConfig) -> MemoryService:
-    """按配置给记忆服务；MaiGO 接入还没实现，开着也只给空实现。"""
+def build_memory(config: MaicraftConfig, store: LocalStore | None) -> MemoryService:
+    """按配置给记忆服务：本地库打开时用本地实现，打不开时退化成无记忆。MaiGO 接入还没实现。"""
     if config.maigo.enabled:
         logger.warning("MaiGO 对接尚未实现，这次按未启用运行")
-    return DisabledMemoryService()
+    if store is None:
+        return DisabledMemoryService()
+    return LocalMemoryService(store, max_chars=config.agent.memory_context_max_chars)
 
 
-def build_agent(config: MaicraftConfig, mod: ModClient) -> Agent:
+def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None) -> Agent:
     """按配置组装常驻主循环；与 mod 的连接由调用方持有，退出时负责关掉。"""
     llm = LLMClient(
         ModelConfig(
@@ -88,8 +91,9 @@ def build_agent(config: MaicraftConfig, mod: ModClient) -> Agent:
         llm=llm,
         call=build_call(mod),
         mod=mod,
-        memory=build_memory(config),
+        memory=build_memory(config, store),
         notes=notes,
+        store=store,
     )
 
 
@@ -187,8 +191,9 @@ def run_resident(config: MaicraftConfig) -> int:
     async def run_and_close() -> None:
         mod = ModClient(config.mod.url, bearer_token=config.mod.bearer_token)
         control = ControlClient(control_base_url(config.mod.url), bearer_token=config.mod.bearer_token)
-        agent = build_agent(config, mod)
-        supervisor = Supervisor(config, control=control, agent=agent)
+        store = open_local_store(Path("data") / "maicraft.db")
+        agent = build_agent(config, mod, store)
+        supervisor = Supervisor(config, control=control, agent=agent, store=store)
         runner = asyncio.create_task(supervisor.run())
         _install_stop_handler(runner)
         try:
