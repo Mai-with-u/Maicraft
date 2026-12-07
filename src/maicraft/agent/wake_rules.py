@@ -23,6 +23,8 @@ __all__ = [
     "goal_paused",
     "goal_question",
     "goal_stalled",
+    "player_joined",
+    "player_left",
     "world_switched",
 ]
 
@@ -88,6 +90,21 @@ def goal_stalled(run: GoalRun) -> WakeDecision:
 
 def decision(run: GoalRun) -> WakeDecision:
     return WakeDecision(wake=True, message=decision_notice(run))
+
+
+def player_joined(name: str) -> WakeDecision:
+    """玩家进服：要叫醒模型并带上新出现的名字，好及时招呼（有人在要认得快）。"""
+    return WakeDecision(
+        wake=True,
+        message=(
+            f'[系统] 玩家 {name} 进入了服务器。可以先看一眼现场（observe(what="scene")）再决定要不要打招呼或一起玩。'
+        ),
+    )
+
+
+def player_left(name: str) -> WakeDecision:
+    """玩家退服：只捎带，不值得单独叫醒；名单的维护由程序自己做。"""
+    return WakeDecision(wake=False, message=f"[系统] 玩家 {name} 离开了服务器。")
 
 
 def goal_gone(goal_id: int, reason: str) -> WakeDecision:

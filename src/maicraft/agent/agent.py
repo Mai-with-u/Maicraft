@@ -42,6 +42,7 @@ from .mod_protocol import (
     goal_run_of,
 )
 from .notes import Notes
+from .presence import PresenceTracker, online_player_names_of, player_name_of
 from .skills import SkillCatalog
 from .wake_queue import WakeQueue
 from .wake_rules import body_event as body_event_rule
@@ -51,6 +52,8 @@ from .wake_rules import goal_gone as goal_gone_rule
 from .wake_rules import goal_paused as goal_paused_rule
 from .wake_rules import goal_question as goal_question_rule
 from .wake_rules import goal_stalled as goal_stalled_rule
+from .wake_rules import player_joined as player_joined_rule
+from .wake_rules import player_left as player_left_rule
 from .wake_rules import world_switched as world_switched_rule
 from .world_identity import WorldIdentity
 
@@ -160,6 +163,11 @@ class Agent:
             clock=self._clock,
             sleep=self._sleep,
         )
+        # 在线玩家名单与有人在/没人在（安静）档位：上线会话开始时建名单，事件与定时复核维护
+        self._presence = PresenceTracker(debounce=config.server_bot.presence_debounce)
+        self._quiet = False
+        self._session_active = False
+        self._stopping = False
 
         self._tools: list[dict[str, Any]] = local_tool_definitions()
         self._connected = False
@@ -182,26 +190,66 @@ class Agent:
 
     # ----- 运行 -----
 
+    def stop(self) -> None:
+        """请求停止常驻循环：正在跑的一轮结束后 ``run`` 返回；下一次 ``run`` 前会复位。"""
+        self._stopping = True
+        self._notify()
+
+    @property
+    def is_quiet(self) -> bool:
+        """现在是不是没人在的安静档位（Supervisor 据此报告三态）。"""
+        return self._quiet
+
+    async def begin_online_session(self) -> None:
+        """刚被唤醒上线：读一次场景建立在线玩家名单，并按名单选定空闲档位。
+
+        重启后事件不补发，这一次全量读取是名单的唯一初始来源；读不到就先按有人在
+        档位开始，名单等事件与定时复核再补。
+        """
+        self._session_active = True
+        self._presence.reset(())
+        self._quiet = False
+        self._empty_turns = 0
+        self._last_turn_end_s = self._clock()
+        try:
+            reply = await self._call(OBSERVE, {"what": "scene"})
+        except ModUnavailable:
+            logger.warning("上线后读场景失败，在线玩家名单等事件与定时复核再补")
+            return
+        if reply.error_code == NO_REPLY:
+            logger.warning("上线后读场景没有拿到回复，在线玩家名单等事件与定时复核再补")
+            return
+        names = online_player_names_of(reply.data)
+        self._presence.reset(names)
+        if not names:
+            self._set_quiet(True)
+        logger.info(f"上线：服务器里另有 {len(names)} 个玩家，空闲档位用 {'安静' if self._quiet else '有人在'}")
+
     async def run(self) -> None:
-        """常驻：连上 mod 后循环等待叫醒、跑一轮。被取消时停掉后台任务。"""
-        chat_task: asyncio.Task[None] | None = None
+        """常驻：连上 mod 后循环等待叫醒、跑一轮。被取消或被 ``stop`` 停下时停掉后台任务。"""
+        self._stopping = False
+        background_tasks: list[asyncio.Task[None]] = []
         try:
             self._goal_watch.start()
-            chat_task = asyncio.create_task(self._chat_loop())
+            background_tasks.append(asyncio.create_task(self._chat_loop()))
+            background_tasks.append(asyncio.create_task(self._presence_loop()))
             await self._main_loop()
         finally:
-            if chat_task is not None:
-                chat_task.cancel()
+            for task in background_tasks:
+                task.cancel()
                 try:
-                    await chat_task
+                    await task
                 except asyncio.CancelledError:
                     pass
             await self._goal_watch.stop()
 
     async def _main_loop(self) -> None:
-        while True:
+        while not self._stopping:
             if not self._connected:
                 await self._connect()
+                if not self._connected:
+                    # 停止请求打断了连接重试：直接回去做退出检查
+                    continue
                 await self._prepare_connection()
                 if not self._connected:
                     # 探测成功但准备失败：按同一序列退避后再试，不让"探测→准备失败"无间隔空转
@@ -222,9 +270,9 @@ class Agent:
         """连上 mod 为止：探测性地读一次自己，失败按 1、2、5、10、30 秒放慢重试。
 
         退避计数在 ``_main_loop`` 里：探测成功但准备失败的下一次重试也按同一序列放慢，
-        准备成功后归零。
+        准备成功后归零。被 ``stop`` 打断时返回，连接没有建立。
         """
-        while True:
+        while not self._stopping:
             reply = await self._probe()
             if reply is not None:
                 if self._ever_connected:
@@ -304,10 +352,11 @@ class Agent:
     async def _wait_for_work(self) -> WakeSource | None:
         """等到有事可做：队列里的叫醒项、到点的公屏批、空闲到点、失败后的重叫醒时刻。
 
-        等待用唤醒事件加超时实现，超时取各时刻里最近的；等待被空唤醒打断时返回 None。
+        等待用唤醒事件加超时实现，超时取各时刻里最近的；等待被空唤醒打断或被 ``stop``
+        打断时返回 None。
         """
         while True:
-            if not self._connected:
+            if self._stopping or not self._connected:
                 # 断线由后台任务发现时，等待在这里被打断，回到主循环顶端去重连
                 return None
             # 模型服务不可用时不取公屏批：消息留在筛选器里，等重试的那一轮一起带上
@@ -330,7 +379,7 @@ class Agent:
                 self._stash_wake_contents([])
                 return WakeSource.EXTERNAL
             if self._idle_due(now):
-                minutes = self._config.agent.idle_replan_minutes
+                minutes = self._idle_replan_minutes()
                 self._wake_queue.push_wake(
                     f"[系统] 你已经空闲 {minutes} 分钟，手上没有在跑的目标。"
                     "决定接下来做什么；确实没有想做的事就结束这一轮。"
@@ -365,18 +414,45 @@ class Agent:
         }
         return any(goal_id not in paused for goal_id in self._goal_watch.tracked_ids())
 
+    def _idle_replan_minutes(self) -> int:
+        """当前档位的空闲叫醒间隔：有人在用 [agent] 的键，没人在用 [server_bot] 的安静键。"""
+        if self._quiet:
+            return self._config.server_bot.quiet_idle_replan_minutes
+        return self._config.agent.idle_replan_minutes
+
+    def _max_empty_turns(self) -> int:
+        """当前档位的连续空轮上限。"""
+        if self._quiet:
+            return self._config.server_bot.quiet_max_empty_turns
+        return self._config.agent.max_empty_turns
+
+    def _set_quiet(self, quiet: bool) -> None:
+        """切换有人在/没人在的空闲档位；换档后重新数连续空轮。"""
+        if quiet == self._quiet:
+            return
+        self._quiet = quiet
+        self._empty_turns = 0
+        if quiet:
+            logger.info(
+                f"服务器里没人在了：空闲改用安静档（{_idle_summary(self._config.server_bot.quiet_idle_replan_minutes, self._config.server_bot.quiet_max_empty_turns)}）"
+            )
+        else:
+            logger.info(
+                f"服务器里有人在：空闲改用有人在档（{_idle_summary(self._config.agent.idle_replan_minutes, self._config.agent.max_empty_turns)}）"
+            )
+
     def _idle_due(self, now: float) -> bool:
         """空闲叫醒的条件都满足了吗：开了这个功能、真的空闲、没超连续空轮上限、时间也到了。"""
-        agent_config = self._config.agent
-        if agent_config.idle_replan_minutes <= 0:
+        idle_minutes = self._idle_replan_minutes()
+        if idle_minutes <= 0:
             return False
         if self._pending_replay or self._fatal_retry_at_s is not None:
             return False
         if self._has_busy_goal():
             return False
-        if self._empty_turns >= agent_config.max_empty_turns:
+        if self._empty_turns >= self._max_empty_turns():
             return False
-        return now >= self._last_turn_end_s + agent_config.idle_replan_minutes * 60
+        return now >= self._last_turn_end_s + idle_minutes * 60
 
     def _wait_timeout(self, now: float) -> float | None:
         """还要等多久：公屏下一批到点、重叫醒时刻、模型服务重试时刻、空闲到点，取最近；没有就是 None。
@@ -393,15 +469,15 @@ class Agent:
             candidates.append(max(0.0, self._replay_at_s - now))
         if self._fatal_retry_at_s is not None:
             candidates.append(max(0.0, self._fatal_retry_at_s - now))
-        agent_config = self._config.agent
+        idle_minutes = self._idle_replan_minutes()
         if (
-            agent_config.idle_replan_minutes > 0
+            idle_minutes > 0
             and not self._pending_replay
             and self._fatal_retry_at_s is None
             and not self._has_busy_goal()
-            and self._empty_turns < agent_config.max_empty_turns
+            and self._empty_turns < self._max_empty_turns()
         ):
-            candidates.append(max(0.0, self._last_turn_end_s + agent_config.idle_replan_minutes * 60 - now))
+            candidates.append(max(0.0, self._last_turn_end_s + idle_minutes * 60 - now))
         return min(candidates) if candidates else None
 
     async def _sleep_then_wake(self, delay: float) -> None:
@@ -786,15 +862,66 @@ class Agent:
         self._notify()
 
     async def _on_body_event(self, event: dict[str, Any]) -> None:
+        kind = str(event.get("kind") or "")
+        if kind == "player_joined":
+            self._handle_player_joined(event)
+            return
+        if kind == "player_left":
+            self._handle_player_left(event)
+            return
         decision = body_event_rule(event)
         if decision.wake:
             self._wake_queue.push_wake(decision.message)
             self._notify()
-        elif str(event.get("kind") or "") == "sky_changed":
+        elif kind == "sky_changed":
             # 天色变化只留最新一条，不让它挤掉别的捎带内容
             self._wake_queue.replace_sky(decision.message)
         else:
             self._wake_queue.push_carry(decision.message)
+
+    def _handle_player_joined(self, event: dict[str, Any]) -> None:
+        """玩家进服：维护名单，有人在要认得快——立即叫醒模型并带上名字。"""
+        name = player_name_of(event)
+        if name and self._presence.joined(name) and self._quiet:
+            self._set_quiet(False)
+        decision = player_joined_rule(name or "（事件里没写名字）")
+        self._wake_queue.push_wake(decision.message)
+        self._notify()
+
+    def _handle_player_left(self, event: dict[str, Any]) -> None:
+        """玩家退服：维护名单，只捎带不叫醒；名单空了的信号攒够防抖次数就切安静档。"""
+        name = player_name_of(event)
+        if name and self._presence.left(name):
+            self._set_quiet(True)
+        decision = player_left_rule(name or "（事件里没写名字）")
+        self._wake_queue.push_carry(decision.message)
+
+    async def _presence_loop(self) -> None:
+        """在线玩家名单的定时复核：有人在档而名单为空时，隔一段时间读一次场景兜底。
+
+        玩家退服事件丢了会一直卡在有人在的档位，靠这里的全量读纠正；没人在（安静）
+        档不发额外调用，mod 的空闲计时由事件长轮询刷新。
+        """
+        poll_s = float(self._config.server_bot.poll_interval_seconds)
+        while not self._stopping:
+            await self._sleep(poll_s)
+            if self._stopping or not self._session_active or not self._connected:
+                continue
+            if self._quiet or self._presence.player_names:
+                continue
+            try:
+                reply = await self._call(OBSERVE, {"what": "scene"})
+            except ModUnavailable:
+                self._mark_disconnected()
+                continue
+            if reply.error_code == NO_REPLY:
+                self._mark_disconnected()
+                continue
+            names = online_player_names_of(reply.data)
+            if names:
+                self._presence.reset(names)
+            elif self._presence.empty_recheck():
+                self._set_quiet(True)
 
     # ----- 公屏事件流 -----
 
@@ -837,3 +964,7 @@ class Agent:
 
 def _image_data_url(image: ModImage) -> str:
     return f"data:{image.mime_type};base64,{image.data}"
+
+
+def _idle_summary(idle_minutes: int, max_empty_turns: int) -> str:
+    return f"每 {idle_minutes} 分钟一轮，连续 {max_empty_turns} 轮没事就停"
