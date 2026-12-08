@@ -166,6 +166,11 @@ class LLMSectionConfig(BaseModel):
     providers: List[LLMProviderConfig] = Field(default_factory=list, description="服务端连接清单")
     models: List[LLMModelConfig] = Field(default_factory=list, description="模型注册清单")
     profiles: LLMProfilesConfig = Field(default_factory=LLMProfilesConfig, description="用途档（agent / digest）")
+    request_log_retention_days: int = Field(
+        default=30,
+        ge=0,
+        description="请求正文 JSONL（logs/llm_requests/）的保留天数，到期文件启动后写入新小时文件时删除；0 = 永久保留",
+    )
 
     @model_validator(mode="after")
     def _validate_references(self) -> "LLMSectionConfig":

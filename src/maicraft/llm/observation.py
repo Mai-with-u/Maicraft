@@ -122,10 +122,12 @@ class LlmCallRecorder:
         store: Optional[LocalStore],
         model_prices: Dict[str, Dict[str, Any]],
         logs_dir: Optional[Path],
+        request_log_retention_days: int = 30,
     ) -> None:
         self._store = store
         self._model_prices = model_prices
         self._logs_dir = logs_dir
+        self._request_log_retention_days = request_log_retention_days
 
     def record(
         self,
@@ -227,4 +229,9 @@ class LlmCallRecorder:
                 "tool_calls": _tool_calls_to_protocol(result.tool_calls),
                 "usage_raw_json": result.usage_raw_json,
             }
-            append_llm_request_log(self._logs_dir, payload, timestamp_ms=started_at_ms)
+            append_llm_request_log(
+                self._logs_dir,
+                payload,
+                timestamp_ms=started_at_ms,
+                retention_days=self._request_log_retention_days,
+            )

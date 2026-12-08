@@ -59,6 +59,7 @@
 - `usage/<模型>_usage.json`：按模型累计的用量与估算费用（本库的 `activity_usage` 存的是逐次明细）。
 - `data/maigo_pending.jsonl`：联动部署时的上报待发队列，见第 4 节。
 - `logs/`：文本日志，给人排错用，程序不读。
+- `logs/llm_requests/YYYYMMDD-HH.jsonl`：每次模型调用的完整请求与响应正文，按小时一个文件。这是本程序唯一 GB 量级、按年增长的数据，因此按文件轮转清理：保留天数由 `[llm].request_log_retention_days` 控制（默认 30，`0` = 永久保留），超期文件在程序写入新的小时文件时删除，删除失败只告警。本库只存调用的统计与预览摘要（`activity_llm_calls` 等表，库内数据不做清理），库行经 `request_id` 与正文文件的一行 JSON 关联。
 
 ## 3. mod 记忆的定位
 

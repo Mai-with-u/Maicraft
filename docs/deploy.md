@@ -93,7 +93,9 @@ bearer_token = "与 mod 侧 serverBot.bearerToken 相同的字符串"
 
 ### `[llm]`：模型
 
-大模型调用走"连接 → 模型注册 → 用途档"三层配置：一条连接（`[[llm.providers]]`）服务多个模型；模型注册（`[[llm.models]]`）给每个模型起引擎内的名字，登记实际 API 标识、价格与上下文窗口；用途档（`[llm.profiles.*]`）声明每个用途按顺序用哪几个模型——第一个是主模型，其余是失败时依次回退的备用模型。`agent` 是主循环的工具调用档，`digest` 是整理、记忆提炼等提炼类调用的小档。
+大模型调用走"连接 → 模型注册 → 用途档"三层配置：一条连接（`[[llm.providers]]`）服务多个模型；模型注册（`[[llm.models]]`）给每个模型起引擎内的名字，登记实际 API 标识、价格与上下文窗口；用途档（`[llm.profiles.*]`）声明每个用途用哪几个模型与起跑顺序怎么定——`selection_strategy` 选 `sequential`（按 `model_list` 原序，默认）、`balance`（优先选累计调用次数最少的模型）或 `random`（每次随机打乱，可固定 `seed` 复现）。策略只决定起跑顺序，某个模型失败后仍按这个顺序依次切下一个。`agent` 是主循环的工具调用档，`digest` 是整理、记忆提炼等提炼类调用的小档。
+
+`[llm]` 段还有 `request_log_retention_days`（默认 30）：每次模型调用的完整请求与响应正文写在 `logs/llm_requests/` 下按小时的 JSONL 文件里，超过保留天数的文件会在程序写入新的小时文件时自动删除；填 `0` 表示永久保留。库里（`data/maicraft.db`）只存调用的统计与预览摘要，完整正文只在这个目录里。
 
 ```toml
 [[llm.providers]]
