@@ -175,12 +175,14 @@ def test_defaults_from_template(template_dir):
     config = load_config()
 
     assert config.meta.version == "0.5.0"
-    assert config.llm.model == "gpt-4o-mini"
-    assert config.llm.api_key == ""
-    assert config.llm.temperature == 0.2
-    assert config.llm.max_tokens == 4096
-    assert config.llm.supports_vision is False
-    assert config.llm.request_timeout_s == 120.0
+    # llm 三层：连接、模型注册、用途档
+    assert [provider.name for provider in config.llm.providers] == ["default"]
+    assert config.llm.providers[0].base_url == "https://api.example.com/v1"
+    assert [model.name for model in config.llm.models] == ["main"]
+    assert config.llm.models[0].model_identifier == "gpt-4o-mini"
+    assert config.llm.profiles.agent.model_list == ["main"]
+    assert config.llm.profiles.digest.model_list == ["main"]
+    assert config.llm.profiles.agent.temperature == 0.3
     assert config.mod.url == "http://127.0.0.1:8766/mcp"
     assert config.mod.events_wait_ms == 25000
     assert config.mod.bearer_token == ""
@@ -265,13 +267,11 @@ level = "DEBUG"
         "token": "",
         "heartbeat_seconds": 60,
     }
-    assert data["llm"]["supports_vision"] is False
-    assert data["llm"]["request_timeout_s"] == 120.0
+    # 旧 [llm] 段退役，新三层是模板默认值
+    assert "api_key" not in data["llm"]
+    assert data["llm"]["providers"][0]["api_key"] == ""
+    assert data["llm"]["profiles"]["agent"]["model_list"] == ["main"]
     # 用户值被保留，版本号跟随模板
-    assert config.llm.api_key == "sk-user-key"
-    assert config.llm.model == "gpt-4o"
-    assert config.llm.temperature == 0.7
-    assert config.llm.max_tokens == 1024
     assert config.logging.level == "DEBUG"
     assert config.meta.version == "0.5.0"
     assert data["meta"]["version"] == "0.5.0"
@@ -312,12 +312,11 @@ def test_upgrade_from_030_template_keeps_user_values(template_dir):
     assert config.logging.level == "DEBUG"
     assert config.logging.rotation == "5 MB"
     assert config.logging.retention == "3 days"
-    assert config.llm.api_key == "sk-user-key"
     assert config.meta.version == "0.5.0"
 
 
 def test_upgrade_log_does_not_leak_secret_values(template_dir, monkeypatch):
-    """升级日志里保留用户设置时，密钥类键（键名含 key/token/secret/password）只写占位，不输出取值。"""
+    """升级日志里保留用户设置时，密钥类键只写占位，不输出取值；结构配置不展开。"""
 
     class RecordingLogger:
         """把日志消息存进列表的替身，不依赖真实日志模块。"""
@@ -335,7 +334,7 @@ def test_upgrade_log_does_not_leak_secret_values(template_dir, monkeypatch):
     monkeypatch.setattr(maicraft.config, "get_logger", lambda name: recording)
     secret = "sk-user-key-1234567890"
     old_config = TEMPLATE_030.replace('rotation = "1 day"', 'rotation = "5 MB"').replace(
-        'api_key = ""', f'api_key = "{secret}"'
+        'branch_id = "maicraft"', f'branch_id = "maicraft"\ntoken = "{secret}"'
     )
     (template_dir / "config.toml").write_text(old_config, encoding="utf-8")
 
@@ -343,7 +342,7 @@ def test_upgrade_log_does_not_leak_secret_values(template_dir, monkeypatch):
 
     joined = "\n".join(recording.messages)
     assert secret not in joined, "密钥取值不得出现在任何日志消息里"
-    assert "llm.api_key = 已设置（不显示）" in joined
+    assert "maigo.token = 已设置（不显示）" in joined
     assert "logging.rotation = 5 MB" in joined, "不敏感的保留设置照旧输出取值"
 
 
@@ -429,9 +428,8 @@ level = "DEBUG"
         text = (template_dir / "config.toml").read_text(encoding="utf-8")
         assert "[bot]" not in text, "模板里没有的段被去掉"
         assert config.meta.version == "0.5.0"
-        assert config.llm.model == "gpt-4o"
-        assert config.llm.api_key == "sk-user-key"
-        assert config.llm.temperature == 0.7
+        # 旧 [llm] 段的键随升级退役，新三层是模板默认值
+        assert config.llm.profiles.agent.model_list == ["main"]
         assert config.logging.level == "DEBUG"
         assert (template_dir / "config.toml.backup").exists()
         (template_dir / "config.toml.backup").unlink()
@@ -440,7 +438,9 @@ level = "DEBUG"
 def test_validation_failure_lists_each_bad_field(template_dir):
     """最终校验失败：报中文错误，写明配置文件路径和每一个出问题的字段，每条一行。"""
     text = PACKAGE_TEMPLATE.read_text(encoding="utf-8")
-    bad_config = text.replace("temperature = 0.2", "temperature = 5.0").replace("max_tokens = 4096", "max_tokens = 1")
+    bad_config = text.replace("retry_delay = 1.0", "retry_delay = -1.0").replace(
+        "poll_interval_seconds = 60", "poll_interval_seconds = 0"
+    )
     (template_dir / "config.toml").write_text(bad_config, encoding="utf-8")
 
     with pytest.raises(ConfigValidationError) as excinfo:
@@ -448,8 +448,8 @@ def test_validation_failure_lists_each_bad_field(template_dir):
 
     message = str(excinfo.value)
     assert str(template_dir / "config.toml") in message
-    assert "llm.temperature" in message
-    assert "llm.max_tokens" in message
+    assert "llm.providers" in message
+    assert "server_bot.poll_interval_seconds" in message
     lines = [line for line in message.splitlines() if line.startswith("- ")]
     assert len(lines) == 2, "每个出问题的字段各占一行"
 
@@ -494,8 +494,8 @@ def test_upgrade_from_040_template_fills_new_keys(template_dir):
         "quiet_idle_replan_minutes": 60,
         "quiet_max_empty_turns": 3,
     }
-    # 用户已有的值保留
-    assert config.llm.api_key == "sk-user-key"
+    # 用户已有的值保留；旧 [llm] 段退役，新三层为模板默认值
+    assert config.llm.profiles.agent.model_list == ["main"]
     assert config.maigo.branch_id == "my-branch"
     assert config.mod.url == "http://127.0.0.1:8766/mcp"
 
@@ -548,3 +548,46 @@ def test_new_keys_fail_validation_on_bad_values():
         MaicraftConfig.model_validate({"maigo": {"visibility": "everyone"}})
     with pytest.raises(ValidationError):
         MaicraftConfig.model_validate({"mod": {"bearer_token": 12345}})
+
+
+def test_llm_three_layers_parse_and_validate():
+    """llm 三层配置：模型引用的连接、用途档引用的模型不对时启动硬错；缓存计费自洽。"""
+    base = {
+        "providers": [{"name": "p1", "base_url": "http://x/v1", "api_key": "k"}],
+        "models": [
+            {
+                "name": "big",
+                "model_identifier": "model-a",
+                "provider": "p1",
+                "price_in": 1.0,
+                "price_out": 2.0,
+                "cache": "hit_discount",
+                "cache_price_in": 0.1,
+                "context_window": 65536,
+            }
+        ],
+        "profiles": {"agent": {"model_list": ["big"]}, "digest": {"model_list": ["big"]}},
+    }
+    config = MaicraftConfig.model_validate({"llm": base})
+    assert config.llm.models[0].context_window == 65536
+
+    # 模型引用不存在的连接
+    bad_provider = {**base, "models": [{**base["models"][0], "provider": "ghost"}]}
+    with pytest.raises(ValidationError, match="provider"):
+        MaicraftConfig.model_validate({"llm": bad_provider})
+
+    # 用途档引用不存在的模型
+    bad_ref = {**base, "profiles": {"agent": {"model_list": ["ghost"]}, "digest": {"model_list": []}}}
+    with pytest.raises(ValidationError, match="model_list"):
+        MaicraftConfig.model_validate({"llm": bad_ref})
+
+    # 未知用途档硬错（封闭集合：agent / digest）
+    with pytest.raises(ValidationError):
+        MaicraftConfig.model_validate(
+            {"llm": {**base, "profiles": {**base["profiles"], "planner": {"model_list": []}}}}
+        )
+
+    # cache=none 却填缓存价：配置矛盾，启动拦下
+    bad_cache = {**base, "models": [{**base["models"][0], "cache": "none", "cache_price_in": 0.5}]}
+    with pytest.raises(ValidationError, match="cache_price_in"):
+        MaicraftConfig.model_validate({"llm": bad_cache})

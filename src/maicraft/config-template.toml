@@ -25,20 +25,65 @@ retention = "7 days"
 compression = "zip"
 
 [llm]
-# 模型名称
-model = "gpt-4o-mini"
-# API密钥
+# 大模型调用走"连接 → 模型注册 → 用途档"三层：一条连接服务多个模型，
+# 模型注册给每个模型起引擎内的名字并登记价格与窗口，用途档声明每个用途
+# 按顺序用哪几个模型（第一个是主模型，其余是失败时依次回退的备用模型）。
+
+# 服务端连接清单：一个服务端一条连接
+[[llm.providers]]
+# 连接名，被下面模型的 provider 字段引用
+name = "default"
+# API 基础地址；本地模型（Ollama、LM Studio 等）也提供 OpenAI 兼容接口，同样填这里
+base_url = "https://api.example.com/v1"
+# API 密钥；无鉴权的端点留空
 api_key = ""
-# API基础URL，留空使用服务方默认地址
-base_url = ""
-# 温度参数，越高越发散
-temperature = 0.2
-# 单次回复的最大token数
-max_tokens = 4096
+# 鉴权方式：bearer（密钥头，默认）/ header（自定义请求头）/ query（查询参数）/ none
+auth_type = "bearer"
+# 随每个请求发给该端点的额外参数（厂商方言逃生舱），如 thinking = { type = "disabled" }
+extra_body = {}
+# 单模型内瞬时失败的重试次数（含首次）与退避的基础间隔秒数
+max_retries = 3
+retry_delay = 1.0
+
+# 模型注册清单：给每个模型起引擎内的名字，登记实际 API 标识、价格与窗口
+[[llm.models]]
+# 模型注册名，被用途档的 model_list 引用
+name = "main"
+# 实际 API 模型标识（发给端点的 model 字段）
+model_identifier = "gpt-4o-mini"
+# 所属连接名（对应上面的 llm.providers[].name）
+provider = "default"
 # 模型能不能看图；false 时 mod 发来的画面只把旁边的文字给模型
-supports_vision = false
-# 单次模型请求的超时秒数
-request_timeout_s = 120.0
+visual = false
+# 价格（每百万 token）：输入价、输出价、缓存计费方式与缓存命中输入价
+# cache = "none" 全价记账；"hit_discount" 分段记账（命中按 cache_price_in，未命中按 price_in），
+# 用 DeepSeek 等缓存价差大的模型选 hit_discount 并填 cache_price_in
+price_in = 0.0
+price_out = 0.0
+cache = "none"
+cache_price_in = 0.0
+# 上下文窗口 token 总量；0 = 未配置
+context_window = 0
+
+# 用途档：agent 主档跑主循环的工具调用轮次；digest 提炼档跑整理轮、记忆提炼等
+# 提炼类调用（小档）。model_list 第一个是主模型，其余按顺序回退
+[llm.profiles.agent]
+model_list = ["main"]
+# 生成温度，越高越发散
+temperature = 0.3
+# 慢调用告警阈值（毫秒）；只告警不切换
+slow_threshold_ms = 15000
+# 一个模型这么久没返回就放弃并切下一个（毫秒）；0 = 一直等
+give_up_ms = 0
+# 思考强度档位（如 low/medium/high，取值看模型支持；空串 = 不控制）
+reasoning_effort = ""
+
+[llm.profiles.digest]
+model_list = ["main"]
+temperature = 0.3
+slow_threshold_ms = 15000
+give_up_ms = 0
+reasoning_effort = ""
 
 [mod]
 # mod 的 MCP 端点地址

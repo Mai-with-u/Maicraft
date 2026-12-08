@@ -5,10 +5,10 @@ import shutil
 import tomllib as tomli
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from packaging import version
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from maicraft.utils.logger import get_logger
 
@@ -44,21 +44,132 @@ class LoggingConfig(BaseModel):
     compression: str = Field(default="zip", description="轮转出的旧文件的压缩格式")
 
 
-class LLMConfig(BaseModel):
-    """LLM配置模型"""
+class LLMProviderConfig(BaseModel):
+    """LLM 连接配置模型（[[llm.providers]]，一个服务端一条连接）
+
+    多个模型复用同一连接；``extra_body`` 是发给该端点每个请求的额外参数
+    （厂商方言逃生舱，如 ``thinking = { type = "disabled" }``）。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    model: str = Field(default="gpt-4o-mini", description="LLM模型名称")
-    api_key: str = Field(default="", description="API密钥")
-    base_url: str = Field(default="", description="API基础URL")
-    temperature: float = Field(default=0.2, ge=0.0, le=2.0, description="温度参数")
-    max_tokens: int = Field(default=4096, ge=100, le=32000, description="最大token数")
-    supports_vision: bool = Field(
-        default=False,
-        description="模型能不能看图；false 时 mod 发来的画面只把旁边的文字给模型",
+    name: str = Field(default="default", description="连接名，被模型的 provider 字段引用")
+    client_type: str = Field(default="openai", description="客户端适配端类型；本地模型（Ollama 等）也用 openai")
+    base_url: str = Field(default="", description="API 基础地址")
+    api_key: str = Field(default="", description="API 密钥；无鉴权的端点留空")
+    auth_type: Literal["bearer", "header", "query", "none"] = Field(
+        default="bearer", description="鉴权方式：密钥头（Bearer 前缀）/ 自定义请求头 / 查询参数 / 无鉴权"
     )
-    request_timeout_s: float = Field(default=120.0, gt=0.0, description="单次模型请求的超时秒数")
+    auth_header_name: str = Field(default="Authorization", description="自定义鉴权请求头的名字（header 方式用）")
+    auth_header_prefix: str = Field(default="Bearer", description="鉴权请求头值的前缀（header 方式用）")
+    auth_query_name: str = Field(default="api_key", description="密钥查询参数的名字（query 方式用）")
+    extra_body: Dict[str, Any] = Field(default_factory=dict, description="随每个请求发给该端点的额外参数")
+    max_retries: int = Field(default=3, ge=0, description="单模型内瞬时失败的重试次数（含首次）")
+    retry_delay: float = Field(default=1.0, ge=0.0, description="重试退避的基础间隔秒数（逐次加倍）")
+
+
+class LLMModelConfig(BaseModel):
+    """LLM 模型注册配置模型（[[llm.models]]）
+
+    注册名（name）是引擎与用途档引用它的名字；实际发给 API 的模型标识是
+    ``model_identifier``（网关别名只存在于上游响应里，落账与计价一律用注册名）。
+    价格是费用计算的唯一口径（每百万 token）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default="default", description="模型注册名，被用途档的 model_list 引用")
+    model_identifier: str = Field(default="gpt-4o-mini", description="实际 API 模型标识（发给端点的 model 字段）")
+    provider: str = Field(default="default", description="所属连接名（对应 llm.providers[].name）")
+    visual: bool = Field(default=False, description="模型能不能看图；false 时 mod 发来的画面只把旁边的文字给模型")
+    reasoning_echo: bool = Field(
+        default=True,
+        description="多步工具调用时把该模型自己上一步的思考原样带回给它；换到备用模型时不带别家模型的思考",
+    )
+    price_in: float = Field(default=0.0, ge=0.0, description="输入 token 单价（每百万 token）")
+    price_out: float = Field(default=0.0, ge=0.0, description="输出 token 单价（每百万 token）")
+    cache: Literal["none", "hit_discount"] = Field(
+        default="none",
+        description=(
+            "缓存计费方式：none = 缓存命中也按输入价全价记账；"
+            "hit_discount = 分段记账（命中 token 按 cache_price_in，未命中按 price_in）"
+        ),
+    )
+    cache_price_in: float = Field(default=0.0, ge=0.0, description="缓存命中输入 token 单价（每百万 token）")
+    context_window: int = Field(default=0, ge=0, description="上下文窗口 token 总量；0 = 未配置")
+
+    @model_validator(mode="after")
+    def _validate_cache_pricing(self) -> "LLMModelConfig":
+        """缓存计费自洽：声明 none 却填缓存价 = 配置矛盾（分段不会生效），启动拦下。"""
+        if self.cache == "none" and self.cache_price_in > 0:
+            raise ValueError(
+                f"模型 {self.name!r} 配置矛盾：cache='none' 时缓存分段计费不生效，"
+                f"但填了 cache_price_in={self.cache_price_in}；"
+                "改为 'hit_discount' 启用分段计费，或把 cache_price_in 置 0"
+            )
+        return self
+
+
+class LLMProfileConfig(BaseModel):
+    """LLM 用途档配置模型（[llm.profiles.<用途>]）
+
+    用途档是"这个用途按顺序用哪几个模型"的配置单元：model_list 的第一个是
+    主模型，其余是回退链。合法用途是封闭集合（agent / digest），未知用途在
+    配置加载期硬错。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_list: List[str] = Field(default_factory=list, description="引用的模型注册名列表（按顺序回退）")
+    temperature: float = Field(default=0.3, ge=0.0, le=2.0, description="生成温度")
+    slow_threshold_ms: int = Field(default=15000, ge=100, description="慢调用告警阈值（毫秒）；只告警不切换")
+    give_up_ms: int = Field(default=0, ge=0, description="一个模型这么久没返回就放弃并切下一个（毫秒）；0 = 一直等")
+    reasoning_effort: str = Field(
+        default="",
+        description="思考强度档位（如 low/medium/high，取值看模型支持；空串 = 不控制）",
+    )
+
+
+class LLMProfilesConfig(BaseModel):
+    """LLM 用途档集合（[llm.profiles]；合法用途的封闭集合，未知用途硬错）"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: LLMProfileConfig = Field(default_factory=LLMProfileConfig, description="agent 主档：主循环的工具调用轮次")
+    digest: LLMProfileConfig = Field(
+        default_factory=LLMProfileConfig, description="digest 提炼档：整理轮、记忆提炼等提炼类调用的小档"
+    )
+
+
+class LLMSectionConfig(BaseModel):
+    """LLM 配置段（[llm]）：连接、模型注册与用途档三层"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    providers: List[LLMProviderConfig] = Field(default_factory=list, description="服务端连接清单")
+    models: List[LLMModelConfig] = Field(default_factory=list, description="模型注册清单")
+    profiles: LLMProfilesConfig = Field(default_factory=LLMProfilesConfig, description="用途档（agent / digest）")
+
+    @model_validator(mode="after")
+    def _validate_references(self) -> "LLMSectionConfig":
+        """三层引用关系在配置加载期校验：模型引用不存在的连接、用途档引用不存在的
+        模型，都是启动硬错，不静默兜底。主档 model_list 为空也在引擎装配期拦下。"""
+        provider_names = [provider.name for provider in self.providers]
+        model_names = [model.name for model in self.models]
+        for model in self.models:
+            if model.provider not in provider_names:
+                raise ValueError(
+                    f"模型 {model.name!r} 的 provider={model.provider!r} 未在 llm.providers 中找到"
+                    f"（可用：{provider_names}）"
+                )
+        for profile_name in ("agent", "digest"):
+            profile = getattr(self.profiles, profile_name)
+            for model_name in profile.model_list:
+                if model_name not in model_names:
+                    raise ValueError(
+                        f"用途档 {profile_name!r} 的 model_list 引用未知模型 {model_name!r}（可用：{model_names}）"
+                    )
+        return self
 
 
 class ModConfig(BaseModel):
@@ -132,7 +243,7 @@ class MaicraftConfig(BaseModel):
 
     meta: MetaConfig = Field(default_factory=MetaConfig, description="配置格式版本")
     logging: LoggingConfig = Field(default_factory=LoggingConfig, description="Logging配置")
-    llm: LLMConfig = Field(default_factory=LLMConfig, description="LLM配置")
+    llm: LLMSectionConfig = Field(default_factory=LLMSectionConfig, description="LLM配置（连接/模型/用途档三层）")
     mod: ModConfig = Field(default_factory=ModConfig, description="mod连接配置")
     agent: AgentConfig = Field(default_factory=AgentConfig, description="agent行为配置")
     chat: ChatConfig = Field(default_factory=ChatConfig, description="聊天配置")
@@ -222,8 +333,11 @@ def _update_config_from_template(config_path: str, template_path_str: str) -> No
                         merged_data[section][key] = existing_data[section][key]
                         if _is_sensitive_key(key):
                             logger.info(f"[配置更新] 保留用户设置: {section}.{key} = 已设置（不显示）")
-                        else:
+                        elif isinstance(existing_data[section][key], (str, int, float, bool)):
                             logger.info(f"[配置更新] 保留用户设置: {section}.{key} = {existing_data[section][key]}")
+                        else:
+                            # 结构值（清单/子表）不展开输出，避免把里面的密钥打进日志
+                            logger.info(f"[配置更新] 保留用户设置: {section}.{key} = （结构配置，不展开）")
                     else:
                         merged_data[section][key] = template_value
             else:
@@ -243,35 +357,68 @@ def _update_config_from_template(config_path: str, template_path_str: str) -> No
         raise
 
 
+def _format_toml_value(value: Any) -> str:
+    """将Python标量值（或标量列表）转换为TOML字面量字符串，确保布尔为小写true/false。"""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        escaped = value.replace('"', '\\"')
+        return f'"{escaped}"'
+    if isinstance(value, (int, float)):
+        return str(value)
+    if value is None:
+        return '""'
+    if isinstance(value, list) and all(not isinstance(item, (dict, list)) for item in value):
+        items = ", ".join(_format_toml_value(v) for v in value)
+        return f"[ {items} ]"
+    return f'"{value}"'
+
+
 def _generate_config_content_with_comments(
     merged_data: Dict[str, Any], template_content: str, existing_content: str
 ) -> str:
-    """生成包含注释的配置文件内容"""
-    lines = []
+    """生成包含注释的配置文件内容
 
+    值是标量（或标量列表）的键直接写在本表内；值是字典的键展开成
+    ``[父表.键]`` 子表；值是"全是字典的列表"的键展开成一行一个
+    ``[[父表.键]]``。注释从模板里按同名表头/同名键提取，取不到就不写注释。
+    """
+    lines = []
     # 添加文件头注释
     lines.append("# Maicraft配置")
     lines.append("")
 
-    def _format_toml_value(value: Any) -> str:
-        """将Python值转换为TOML字面量字符串，确保布尔为小写true/false。"""
-        if isinstance(value, bool):
-            return "true" if value else "false"
-        if isinstance(value, str):
-            escaped = value.replace('"', '\\"')
-            return f'"{escaped}"'
-        if isinstance(value, (int, float)):
-            return str(value)
-        if value is None:
-            return '""'
-        if isinstance(value, list):
-            items = ", ".join(_format_toml_value(v) for v in value)
-            return f"[ {items} ]"
-        return f'"{str(value)}"'
+    def _emit_table(prefix: str, values: Dict[str, Any]) -> None:
+        # 先写标量键，再写子表，保证 TOML 里键都归属正确的表头
+        for key, value in values.items():
+            if isinstance(value, dict) or (isinstance(value, list) and value and isinstance(value[0], dict)):
+                continue
+            key_comment = _extract_key_comment(template_content, prefix, key)
+            if key_comment:
+                lines.append(key_comment)
+            lines.append(f"{key} = {_format_toml_value(value)}")
+        for key, value in values.items():
+            if isinstance(value, dict):
+                sub = f"{prefix}.{key}"
+                lines.append("")
+                section_comment = _extract_section_comment(template_content, sub)
+                if section_comment:
+                    lines.append(section_comment)
+                lines.append(f"[{sub}]")
+                _emit_table(sub, value)
+            elif isinstance(value, list) and value and isinstance(value[0], dict):
+                sub = f"{prefix}.{key}"
+                for item in value:
+                    lines.append("")
+                    section_comment = _extract_section_comment(template_content, sub)
+                    if section_comment:
+                        lines.append(section_comment)
+                    lines.append(f"[[{sub}]]")
+                    _emit_table(sub, item)
 
     # 为每个section生成内容
     for section, values in merged_data.items():
-        # 添加section注释（从模板中提取）
+        lines.append("")
         section_comment = _extract_section_comment(template_content, section)
         if section_comment:
             lines.append(section_comment)
@@ -279,53 +426,44 @@ def _generate_config_content_with_comments(
         lines.append(f"[{section}]")
 
         if isinstance(values, dict):
-            for key, value in values.items():
-                # 添加key的注释（从模板中提取）
-                key_comment = _extract_key_comment(template_content, section, key)
-                if key_comment:
-                    lines.append(key_comment)
-
-                # 添加配置项
-                lines.append(f"{key} = {_format_toml_value(value)}")
+            _emit_table(section, values)
         else:
             lines.append(f"value = {_format_toml_value(values)}")
-
-        lines.append("")
 
     return "\n".join(lines)
 
 
 def _extract_section_comment(content: str, section: str) -> str:
-    """从内容中提取section的注释"""
+    """从内容中提取表的注释：表头写作 ``[表名]`` 或数组表 ``[[表名]]`` 都认。"""
     lines = content.split("\n")
-    section_line = f"[{section}]"
-
-    for i, line in enumerate(lines):
-        if line.strip() == section_line:
-            # 查找section前的注释
-            for j in range(i - 1, -1, -1):
-                comment_line = lines[j].strip()
-                if comment_line.startswith("#"):
-                    return comment_line
-                elif comment_line == "":
-                    continue
-                else:
-                    break
-            break
+    for section_line in (f"[{section}]", f"[[{section}]]"):
+        for i, line in enumerate(lines):
+            if line.strip() == section_line:
+                # 查找section前的注释
+                for j in range(i - 1, -1, -1):
+                    comment_line = lines[j].strip()
+                    if comment_line.startswith("#"):
+                        return comment_line
+                    elif comment_line == "":
+                        continue
+                    else:
+                        break
+                break
 
     return ""
 
 
 def _extract_key_comment(content: str, section: str, key: str) -> str:
-    """从内容中提取key的注释"""
+    """从内容中提取key的注释：表头 ``[表名]`` 与 ``[[表名]]`` 都认。"""
     lines = content.split("\n")
+    headers = (f"[{section}]", f"[[{section}]]")
     in_section = False
 
     for i, line in enumerate(lines):
         line_stripped = line.strip()
 
         # 检查是否进入目标section
-        if line_stripped == f"[{section}]":
+        if line_stripped in headers:
             in_section = True
             continue
 
