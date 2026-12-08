@@ -1,11 +1,14 @@
 """LLM 调用引擎 - 编排层
 
-一次 LLM 调用的编排：按用途 profile 从 ``model_list`` 原序选型、单模型
-内重试、慢调用告警与故障切换。
+一次 LLM 调用的编排：按用途 profile 的选型策略从 ``model_list`` 定出本次
+尝试顺序、单模型内重试、慢调用告警与故障切换。
 
 设计要点：
 
-- **选型**：按 profile 的 model_list 原序起跑（首个是主模型，其余是回退链）。
+- **选型**：按 profile 的 ``selection_strategy`` 定起始顺序——sequential 按
+  model_list 原序（首个是主模型，其余是回退链）；balance 优先选累计调用
+  次数最少的模型（并列按原序）；random 每次调用随机打乱（可固定种子复现）。
+  策略只决定起始顺序，失败仍按这个顺序依次切下一个。
 - **故障切换**：当前模型失败（不可恢复 / 超时 / 放弃等待）切下一个；
   超 ``slow_threshold_ms`` 仅告警（不切）——慢不是失败。成功后立即返回。
 - **放弃等待**：默认一直等模型返回（长回复不被宿主时限掐断）；profile 设了
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import time
 import uuid
@@ -370,7 +374,7 @@ class LLMEngine:
     """LLM 调用引擎 - profile 驱动的多模型故障切换
 
     职责：
-    - 按 profile.model_list 原序调度模型（主模型优先，其余为回退链）
+    - 按 profile 的选型策略调度模型（sequential 原序 / balance 均衡 / random 随机）
     - 故障切换（当前模型失败切下一个）与慢调用告警
     - 内置重试（仅在同一模型上重试，不跨模型）
     - 观测出库（两行活动记录 / 请求正文 JSONL）委托注入的观测入口，
@@ -415,6 +419,9 @@ class LLMEngine:
         self._models: Dict[str, Tuple[Dict[str, Any], str]] = {}
         # profile_name -> ResolvedProfile 快照
         self._profiles: Dict[str, ResolvedProfile] = {}
+        # profile_name -> {model_name: 累计调用次数}；balance 策略挑最闲的模型用，
+        # 内存态，进程生命周期内有效
+        self._model_call_counts: Dict[str, Dict[str, int]] = {}
         # 价格表（{model_identifier: {price_in, price_out, ...}}），费用计算唯一口径
         self._model_prices: Dict[str, Dict[str, Any]] = {}
         self._retry_config = RetryConfig()
@@ -438,6 +445,7 @@ class LLMEngine:
         self._provider_clients.clear()
         self._models.clear()
         self._profiles.clear()
+        self._model_call_counts.clear()
         self._last_all_failed_alert_ms = 0
         self._last_account_alert_ms = 0
         # 原地清空不改引用：观测器按引用持有价格表，重绑会使其拿到永久空表
@@ -567,12 +575,38 @@ class LLMEngine:
         resolved = self._profiles.get(self._resolve_profile_name(profile))
         if resolved is None or not resolved.models:
             return False
-        return resolved.models[0].visual
+        return self._select_models_for_call(resolved)[0].visual
 
     def _get_profile(self, profile_name: str) -> ResolvedProfile:
         if profile_name not in self._profiles:
             raise ValueError(f"profile {profile_name!r} 未配置。已配置的 profile: {list(self._profiles.keys())}")
         return self._profiles[profile_name]
+
+    # === 内部：模型选型（按 selection_strategy 定起始顺序）===
+
+    def _select_models_for_call(self, profile: ResolvedProfile) -> List[ResolvedModel]:
+        """按 profile.selection_strategy 返回本次调用的模型尝试顺序。
+
+        - sequential：model_list 原序（首个起跑）
+        - balance：累计调用次数最少的优先，并列按 model_list 原序稳定
+        - random：随机打乱；固定 seed（>0）时每次调用新建同种子 RNG，顺序可复现，
+          也不受上次 shuffle 残留状态影响
+
+        策略只决定起始顺序；某个模型失败后仍按返回的顺序依次切下一个。
+        """
+        models = list(profile.models)
+        strategy = profile.selection_strategy
+        if strategy == "balance":
+            counts = self._model_call_counts.get(profile.profile_name, {})
+            indexed = list(enumerate(models))
+            indexed.sort(key=lambda pair: (counts.get(pair[1].model_name, 0), pair[0]))
+            return [model for _, model in indexed]
+        if strategy == "random":
+            rng = random.Random(profile.random_seed) if profile.random_seed > 0 else random.Random()
+            rng.shuffle(models)
+            return models
+        # sequential（含未知策略的防御兜底：bootstrap 解析期已拦下未知名字）
+        return models
 
     # === 内部：故障切换调用 ===
 
@@ -588,7 +622,7 @@ class LLMEngine:
             ``error`` 字段列出尝试过的所有模型名。
         """
         profile = self._get_profile(profile_name)
-        models_to_try = list(profile.models)
+        models_to_try = self._select_models_for_call(profile)
 
         request_id = f"req_{uuid.uuid4().hex[:12]}"
         started_at_ms = self._clock()
@@ -599,6 +633,9 @@ class LLMEngine:
 
         for idx, resolved_model in enumerate(models_to_try):
             attempted_models.append(resolved_model.model_name)
+            # balance 策略的计数口径：每次尝试（含失败后的切换尝试）都累计
+            profile_counts = self._model_call_counts.setdefault(profile_name, {})
+            profile_counts[resolved_model.model_name] = profile_counts.get(resolved_model.model_name, 0) + 1
             client = self._provider_clients[resolved_model.provider_name]
             model_identifier = resolved_model.model_identifier
             provider_cfg = self._providers[resolved_model.provider_name][0]
@@ -902,4 +939,5 @@ class LLMEngine:
         self._providers.clear()
         self._models.clear()
         self._profiles.clear()
+        self._model_call_counts.clear()
         self._model_prices.clear()

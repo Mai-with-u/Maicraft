@@ -1,7 +1,7 @@
 """LLM 引擎包：所有大模型调用的统一通道。
 
-一次模型调用怎么走：调用方给消息列表与工具，引擎按用途 profile 的模型清单
-原序调用（主模型失败按回退链切下一个），返回归一化的响应字典。失败处理
+一次模型调用怎么走：调用方给消息列表与工具，引擎按用途 profile 的选型策略
+定尝试顺序调用（首选模型失败按这个顺序切下一个），返回归一化的响应字典。失败处理
 （重试、切换、放弃等待）与观测（用量落库、请求正文出库）都由引擎收走，
 调用方只声明自己用哪个用途档（``agent`` 主档 / ``digest`` 提炼档）。
 
@@ -52,8 +52,16 @@ class LLMClient:
             client_factory=client_factory,
             clock=clock,
         )
-        # 观测出库：按引用持有引擎的价格表，费用口径与引擎一致
-        self.engine.set_recorder(LlmCallRecorder(store, self.engine.model_prices, logs_dir))
+        # 观测出库：按引用持有引擎的价格表，费用口径与引擎一致；
+        # 正文 JSONL 的保留天数取自 [llm] 配置（0 = 永久保留）
+        self.engine.set_recorder(
+            LlmCallRecorder(
+                store,
+                self.engine.model_prices,
+                logs_dir,
+                request_log_retention_days=int(getattr(llm_config, "request_log_retention_days", 30) or 0),
+            )
+        )
 
     async def chat_messages(
         self,

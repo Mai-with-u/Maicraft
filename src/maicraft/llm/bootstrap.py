@@ -6,7 +6,8 @@
   共享客户端实例，多个 profile / model 复用同一连接。
 - **模型索引**：``[[llm.models]]`` 按 name 建索引并校验 provider 引用。
 - **profile 解析快照**：``[llm.profiles.<name>]`` 的 ``model_list`` 锁定为
-  有序的 (model, provider) 序列，供引擎按原序故障切换。
+  有序的 (model, provider) 序列，连同选型策略（sequential / balance / random）
+  一起供引擎定每次调用的尝试顺序。
 
 引擎在 setup 期调用本模块，自身不接触装配细节。
 """
@@ -81,11 +82,13 @@ class ResolvedModel(BaseModel):
 
 
 class ResolvedProfile(BaseModel):
-    """profile 解析快照（按 model_list 顺序锁定 model 实例，原序回退）"""
+    """profile 解析快照（按选型策略确定每次调用的尝试顺序，失败按该顺序回退）"""
 
     profile_name: str
     slow_threshold_ms: int
     give_up_ms: int = 0  # 一个模型这么久没返回就放弃、切下一个；0 = 一直等
+    selection_strategy: str = "sequential"  # 选型策略名：sequential / balance / random
+    random_seed: int = 0  # random 策略的随机种子；0 = 不固定
     temperature: float = 0.3
     reasoning_effort: str = ""
     models: List[ResolvedModel] = Field(default_factory=list)
@@ -177,10 +180,28 @@ def build_resolved_profile(
             )
         )
 
+    strategy_cfg = pcfg.get("selection_strategy") or {}
+    if isinstance(strategy_cfg, dict):
+        strategy_name = str(strategy_cfg.get("name", "sequential") or "sequential")
+        seed = int(strategy_cfg.get("seed", 0) or 0)
+    else:
+        # 兼容 pydantic 对象形态（构造方直接传模型对象而非 dict）
+        strategy_name = str(getattr(strategy_cfg, "name", "sequential") or "sequential")
+        seed = int(getattr(strategy_cfg, "seed", 0) or 0)
+
+    if strategy_name not in ("sequential", "balance", "random"):
+        raise ValueError(
+            f"profile {pname!r}.selection_strategy.name={strategy_name!r} 不认识，"
+            "可选值：'sequential'（按 model_list 原序）、'balance'（优先选调用次数最少的模型）、"
+            "'random'（每次随机打乱名单）"
+        )
+
     return ResolvedProfile(
         profile_name=pname,
         slow_threshold_ms=int(pcfg.get("slow_threshold_ms", 15_000) or 15_000),
         give_up_ms=max(0, int(pcfg.get("give_up_ms", 0) or 0)),
+        selection_strategy=strategy_name,
+        random_seed=seed,
         temperature=pcfg.get("temperature", 0.3),
         reasoning_effort=pcfg.get("reasoning_effort", "") or "",
         models=resolved_models,

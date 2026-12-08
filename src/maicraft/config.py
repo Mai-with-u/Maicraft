@@ -110,6 +110,20 @@ class LLMModelConfig(BaseModel):
         return self
 
 
+class LLMSelectionStrategyConfig(BaseModel):
+    """LLM 用途档的模型选型策略配置（[llm.profiles.<用途>.selection_strategy]）
+
+    策略只决定每次调用从名单里的谁起跑：sequential = 按 model_list 原序；
+    balance = 优先选累计调用次数最少的模型（并列按 model_list 原序）；
+    random = 每次调用随机打乱名单。失败后仍按这个顺序依次切下一个。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default="sequential", description="选型策略名：sequential / balance / random")
+    seed: int = Field(default=0, ge=0, description="random 策略的随机种子；0 = 不固定，>0 = 固定种子便于复现")
+
+
 class LLMProfileConfig(BaseModel):
     """LLM 用途档配置模型（[llm.profiles.<用途>]）
 
@@ -121,6 +135,9 @@ class LLMProfileConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_list: List[str] = Field(default_factory=list, description="引用的模型注册名列表（按顺序回退）")
+    selection_strategy: LLMSelectionStrategyConfig = Field(
+        default_factory=LLMSelectionStrategyConfig, description="模型选型策略（起跑顺序谁先谁后）"
+    )
     temperature: float = Field(default=0.3, ge=0.0, le=2.0, description="生成温度")
     slow_threshold_ms: int = Field(default=15000, ge=100, description="慢调用告警阈值（毫秒）；只告警不切换")
     give_up_ms: int = Field(default=0, ge=0, description="一个模型这么久没返回就放弃并切下一个（毫秒）；0 = 一直等")

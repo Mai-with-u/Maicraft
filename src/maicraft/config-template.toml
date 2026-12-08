@@ -77,6 +77,13 @@ slow_threshold_ms = 15000
 give_up_ms = 0
 # 思考强度档位（如 low/medium/high，取值看模型支持；空串 = 不控制）
 reasoning_effort = ""
+# 模型选型策略：sequential = 按 model_list 原序起跑（默认）；
+# balance = 优先选累计调用次数最少的模型，并列按原序；
+# random = 每次调用随机打乱名单（seed > 0 时固定随机种子，顺序可复现）。
+# 策略只决定起跑顺序，某模型失败后仍按这个顺序依次切下一个
+[llm.profiles.agent.selection_strategy]
+name = "sequential"
+seed = 0
 
 [llm.profiles.digest]
 model_list = ["main"]
@@ -84,6 +91,10 @@ temperature = 0.3
 slow_threshold_ms = 15000
 give_up_ms = 0
 reasoning_effort = ""
+# 选型策略同上（sequential / balance / random）
+[llm.profiles.digest.selection_strategy]
+name = "sequential"
+seed = 0
 
 [mod]
 # mod 的 MCP 端点地址
