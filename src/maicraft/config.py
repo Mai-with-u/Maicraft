@@ -108,6 +108,8 @@ class MaigoConfig(BaseModel):
     visibility: Literal["public", "group", "private"] = Field(
         default="group", description="本 agent 的记忆在 Maigo 里的可见范围"
     )
+    token: str = Field(default="", description="访问 Maigo 用的 Bearer 令牌；留空表示服务端不设令牌")
+    heartbeat_seconds: int = Field(default=60, ge=5, description="上线期间给 Maigo 发心跳的间隔秒数")
 
 
 class ServerBotConfig(BaseModel):

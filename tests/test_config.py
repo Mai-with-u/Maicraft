@@ -262,6 +262,8 @@ level = "DEBUG"
         "url": "http://127.0.0.1:8768",
         "branch_id": "maicraft",
         "visibility": "group",
+        "token": "",
+        "heartbeat_seconds": 60,
     }
     assert data["llm"]["supports_vision"] is False
     assert data["llm"]["request_timeout_s"] == 120.0

@@ -77,6 +77,10 @@ url = "http://127.0.0.1:8768"
 branch_id = "maicraft"
 # 本 agent 的记忆在 Maigo 里的可见范围，可选: public, group, private
 visibility = "group"
+# 访问 Maigo 用的 Bearer 令牌，留空表示服务端不设令牌
+token = ""
+# 上线期间给 Maigo 发心跳的间隔秒数
+heartbeat_seconds = 60
 
 [server_bot]
 # 非直播时段服务端模式的参数（行为尚未接入）
