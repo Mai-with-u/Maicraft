@@ -850,3 +850,59 @@ class FakeMaigoHttp(ScriptedControlHttp):
         if fixed is None:
             raise RuntimeError(f"假 HTTP 层没有为 {method} {path} 准备回复")
         return fixed
+
+
+class FakeProviderClient:
+    """替身：实现引擎要求的 provider 客户端协议（generate + cleanup）。
+
+    script 给一个函数时每次调用都用它；给列表时按次序取用（元素是
+    ``maicraft.llm.payload.Response`` 或异常实例，用完后回默认成功响应）。
+    requests 记下每次调用的（model 标识, GenerateRequest），供断言。
+    """
+
+    def __init__(self, script: Callable[..., Any] | list[Any] | None = None) -> None:
+        self.script = script if callable(script) else None
+        self.steps: list[Any] = list(script) if isinstance(script, list) else []
+        self.requests: list[tuple[str, Any]] = []
+        self.cleaned_up = 0
+
+    async def generate(self, request: Any, *, model: str, **_kwargs: Any) -> Any:
+        # 延迟 import 避免生产包在测试收集期被假件反向牵连
+        from maicraft.llm.payload import Response
+
+        self.requests.append((model, request))
+        if self.steps:
+            step = self.steps.pop(0)
+        elif self.script is not None:
+            step = self.script(request, model)
+        else:
+            step = None
+        if isinstance(step, BaseException):
+            raise step
+        if isinstance(step, Response):
+            return step
+        return Response(success=True, content="好的", model=model, finish_reason="stop")
+
+    async def cleanup(self) -> None:
+        self.cleaned_up += 1
+
+
+def make_llm_config(overrides: dict[str, Any] | None = None, **kw_overrides: Any) -> Any:
+    """测试用：构造一份最小的三层 LLM 配置（单 provider 单模型，agent/digest 都指它）。
+
+    ``overrides`` / ``kw_overrides`` 里的顶层键（providers / models / profiles）
+    整体替换默认值后交给 pydantic 校验，测试里改价格、换模型名用它。
+    """
+    from maicraft.config import LLMSectionConfig
+
+    llm: dict[str, Any] = {
+        "providers": [{"name": "test-provider", "base_url": "http://localhost:9/v1", "api_key": "test-key"}],
+        "models": [{"name": "test-model", "model_identifier": "test-identifier", "provider": "test-provider"}],
+        "profiles": {
+            "agent": {"model_list": ["test-model"]},
+            "digest": {"model_list": ["test-model"]},
+        },
+    }
+    llm.update(overrides or {})
+    llm.update(kw_overrides)
+    return LLMSectionConfig.model_validate(llm)
