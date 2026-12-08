@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 from maicraft.config import MaicraftConfig
 from maicraft.control_client import ControlClient, ControlRejected, ControlUnavailable
 from maicraft.guardrail import WakePlan, guardrail_of, wake_moment
+from maicraft.maigo_adapter import MaigoSessionHooks
 from maicraft.storage import LocalStore
 from maicraft.utils.logger import get_logger
 
@@ -82,6 +83,7 @@ class Supervisor:
         control: ControlClient,
         agent: OnlineAgent,
         store: LocalStore | None = None,
+        maigo: MaigoSessionHooks | None = None,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_now: Callable[[], dt.datetime] | None = None,
@@ -90,9 +92,12 @@ class Supervisor:
     ) -> None:
         """组装生命周期主循环。``wall_now`` 回带时区的现在时刻（算作息用），缺省取 UTC 的系统时刻；
         ``rng`` 回 0~1 的随机数（唤醒偏移用），``tz_loader`` 按时区名加载时区，测试里都可注入。
+        ``maigo`` 是联动部署时的 MaiGO 场次钩子（签出/签入），单独部署时不给。
         """
         self._control = control
         self._agent = agent
+        # MaiGO 场次钩子；联动部署时上线签出、下线签入，失败只记日志
+        self._maigo = maigo
         # 本地 SQLite 存储；打不开时是 None，会话起止这次不落库
         self._local_store = store
         self._sleep = sleep
@@ -217,6 +222,7 @@ class Supervisor:
         self._online = True
         self._record_session_start()
         await self._agent.begin_online_session()
+        await self._begin_maigo_session()
         self._agent_task = asyncio.create_task(self._agent.run())
         logger.info("agent 主循环已启动")
         while True:
@@ -233,6 +239,7 @@ class Supervisor:
                 logger.info("真人客户端上线接管，停掉 agent 等退服")
                 await self._stop_agent()
                 self._record_session_end(SESSION_END_KICKED)
+                await self._end_maigo_session()
                 self._online = False
                 self._next_wake_reason = WAKE_REASON_HANDOVER
                 await self._wait_client_offline()
@@ -241,6 +248,7 @@ class Supervisor:
                 logger.info("mod 让角色下线了，结束这趟会话")
                 await self._stop_agent()
                 self._record_session_end(SESSION_END_MOD_OFFLINE)
+                await self._end_maigo_session()
                 self._online = False
                 self._next_wake_reason = WAKE_REASON_RESUME
                 return
@@ -264,6 +272,24 @@ class Supervisor:
             self._local_store.record_session_end(row_id, self._wall_now_ms(), reason)
         except Exception as exc:  # noqa: BLE001 - 落库失败不影响会话收尾
             logger.warning(f"写本地库失败（会话结束）：{type(exc).__name__}: {exc}")
+
+    async def _begin_maigo_session(self) -> None:
+        """联动部署时签出 MaiGO 场次；单独部署没有钩子，什么都不做。"""
+        if self._maigo is None:
+            return
+        try:
+            await self._maigo.session_begin()
+        except Exception as exc:  # noqa: BLE001 - MaiGO 不在时不影响游戏
+            logger.warning(f"MaiGO 签出失败，本会话不带 MaiGO 继续：{type(exc).__name__}: {exc}")
+
+    async def _end_maigo_session(self) -> None:
+        """联动部署时签入 MaiGO 场次；单独部署没有钩子，什么都不做。"""
+        if self._maigo is None:
+            return
+        try:
+            await self._maigo.session_end()
+        except Exception as exc:  # noqa: BLE001 - MaiGO 不在时不影响会话收尾
+            logger.warning(f"MaiGO 签入失败：{type(exc).__name__}: {exc}")
 
     def _wall_now_ms(self) -> int:
         return int(self._wall_now().timestamp() * 1000)
@@ -298,6 +324,7 @@ class Supervisor:
             await self._stop_agent()
             if self._online:
                 self._record_session_end(LOGOUT_REASON)
+                await self._end_maigo_session()
                 self._online = False
                 logger.info("请求 mod 让角色优雅下线")
                 try:
