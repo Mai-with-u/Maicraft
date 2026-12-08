@@ -144,8 +144,47 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
     conn.executescript(_V2_SCHEMA)
 
 
+# 版本 3 的迁移语句：activity_usage 补缓存/思考 token 与费用列（旧列默认值兜底
+# 历史行），并新建 activity_llm_calls——每次模型调用一行的明细表（成功失败都写）。
+_V3_STATEMENTS = """
+ALTER TABLE activity_usage ADD COLUMN cache_hit_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE activity_usage ADD COLUMN cache_miss_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE activity_usage ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE activity_usage ADD COLUMN cost REAL NOT NULL DEFAULT 0;
+CREATE TABLE activity_llm_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL DEFAULT '',
+    started_at_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    profile_name TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    success INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_miss_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cost REAL NOT NULL DEFAULT 0,
+    preview_text TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_activity_llm_calls_at ON activity_llm_calls(started_at_ms);
+CREATE INDEX idx_activity_llm_calls_profile ON activity_llm_calls(profile_name);
+CREATE INDEX idx_activity_llm_calls_model ON activity_llm_calls(model_name);
+"""
+
+
+def _migrate_v3(conn: sqlite3.Connection) -> None:
+    """版本 3：模型用量账补缓存/思考/费用列，新建调用明细表。"""
+    for statement in _V3_STATEMENTS.strip().split(";"):
+        statement = statement.strip()
+        if statement:
+            conn.execute(statement)
+
+
 # 迁移注册表：下标 0 是版本 1；升级只允许从最后一版走到最后一版+1
-_MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migrate_v1, _migrate_v2]
+_MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migrate_v1, _migrate_v2, _migrate_v3]
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,12 +324,85 @@ class LocalStore:
         ).fetchall()
 
     def record_usage(
-        self, model: str, prompt_tokens: int, completion_tokens: int, total_tokens: int, at_ms: int
+        self,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        at_ms: int,
+        *,
+        cache_hit_tokens: int = 0,
+        cache_miss_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        cost: float = 0.0,
     ) -> None:
-        """记一次模型调用的用量。"""
+        """记一次模型调用的用量（仅成功且带 usage 的调用写一行）。"""
         self._conn.execute(
-            "INSERT INTO activity_usage(model, prompt_tokens, completion_tokens, total_tokens, at_ms) VALUES (?,?,?,?,?)",
-            (model, prompt_tokens, completion_tokens, total_tokens, at_ms),
+            """
+            INSERT INTO activity_usage(
+                model, prompt_tokens, completion_tokens, total_tokens, at_ms,
+                cache_hit_tokens, cache_miss_tokens, reasoning_tokens, cost
+            ) VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                model,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                at_ms,
+                cache_hit_tokens,
+                cache_miss_tokens,
+                reasoning_tokens,
+                cost,
+            ),
+        )
+        self._conn.commit()
+
+    def record_llm_call(
+        self,
+        *,
+        request_id: str,
+        started_at_ms: int,
+        duration_ms: int,
+        profile_name: str,
+        model_name: str,
+        success: bool,
+        error: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        cache_hit_tokens: int,
+        cache_miss_tokens: int,
+        reasoning_tokens: int,
+        cost: float,
+        preview_text: str,
+    ) -> None:
+        """记一次模型调用明细（activity_llm_calls，成功失败都写一行）。"""
+        self._conn.execute(
+            """
+            INSERT INTO activity_llm_calls(
+                request_id, started_at_ms, duration_ms, profile_name, model_name,
+                success, error, prompt_tokens, completion_tokens, total_tokens,
+                cache_hit_tokens, cache_miss_tokens, reasoning_tokens, cost, preview_text
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                request_id,
+                started_at_ms,
+                duration_ms,
+                profile_name,
+                model_name,
+                1 if success else 0,
+                error,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cache_hit_tokens,
+                cache_miss_tokens,
+                reasoning_tokens,
+                cost,
+                preview_text,
+            ),
         )
         self._conn.commit()
 

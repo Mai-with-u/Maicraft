@@ -25,6 +25,7 @@ def test_open_creates_all_tables_and_indexes(tmp_path: Path) -> None:
         "activity_goals",
         "activity_milestones",
         "activity_usage",
+        "activity_llm_calls",
         "players",
         "commitments",
         "rules",
@@ -33,6 +34,9 @@ def test_open_creates_all_tables_and_indexes(tmp_path: Path) -> None:
         "idx_activity_goals_goal",
         "idx_activity_milestones_at",
         "idx_activity_usage_at",
+        "idx_activity_llm_calls_at",
+        "idx_activity_llm_calls_profile",
+        "idx_activity_llm_calls_model",
         "idx_players_name",
         "idx_commitments_status",
         "idx_rules_save",
@@ -41,7 +45,7 @@ def test_open_creates_all_tables_and_indexes(tmp_path: Path) -> None:
     ):
         assert expected in names
     versions = [row["version"] for row in store.query("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2]
+    assert versions == [1, 2, 3]
     store.close()
 
 
