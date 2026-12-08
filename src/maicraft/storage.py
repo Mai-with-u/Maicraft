@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -185,6 +187,47 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
 
 # 迁移注册表：下标 0 是版本 1；升级只允许从最后一版走到最后一版+1
 _MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migrate_v1, _migrate_v2, _migrate_v3]
+
+# 迁移前备份保留份数：超出按备份名里的时间戳删最旧的
+_BACKUP_KEEP_COUNT = 5
+
+
+def _schema_version(conn: sqlite3.Connection) -> int:
+    """读注册表里的最新版本号；注册表还不存在（全新库）按版本 0 处理。"""
+    try:
+        row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
+    except sqlite3.OperationalError:
+        return 0
+    return int(row["v"]) if row is not None and row["v"] is not None else 0
+
+
+def _backup_before_migration(conn: sqlite3.Connection, db_path: Path, target_version: int, now_ms: int) -> None:
+    """迁移前用 SQLite 在线备份 API 把当前库快照到库同目录的 ``backups/``。
+
+    备份失败只告警不阻塞迁移（启动可用性优先于备份完备性）；快照完成后按保留份数删旧。
+    """
+    try:
+        backup_dir = db_path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        target = backup_dir / f"{db_path.stem}-pre-v{target_version}-{now_ms}.db"
+        destination = sqlite3.connect(target)
+        try:
+            conn.backup(destination)
+        finally:
+            destination.close()
+        _prune_old_backups(backup_dir, db_stem=db_path.stem)
+        logger.info(f"迁移前备份完成（升到 v{target_version}）：{target}")
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning(f"迁移前备份失败，继续迁移：{type(exc).__name__}: {exc}")
+
+
+def _prune_old_backups(backup_dir: Path, *, db_stem: str) -> None:
+    """只留最近 ``_BACKUP_KEEP_COUNT`` 份迁移前备份；备份名带毫秒时间戳，按名字排序即按时间排序。"""
+    backups = sorted(backup_dir.glob(f"{db_stem}-pre-v*.db"))
+    for old in backups[:-_BACKUP_KEEP_COUNT]:
+        with suppress(OSError):
+            old.unlink()
+            logger.info(f"删除超期的迁移前备份：{old}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,13 +642,23 @@ class LocalStore:
         ]
 
 
-def open_local_store(path: Path, *, on_error: Callable[[str], None] | None = None) -> LocalStore | None:
-    """打开本地库并把表结构升到最新版；失败时记日志并返回 None（调用方按无库降级）。"""
+def open_local_store(
+    path: Path, *, on_error: Callable[[str], None] | None = None, wall_now_ms: Callable[[], int] | None = None
+) -> LocalStore | None:
+    """打开本地库并把表结构升到最新版；失败时记日志并返回 None（调用方按无库降级）。
+
+    ``wall_now_ms`` 回当前毫秒时刻（备份文件名用），测试里注入假时钟；缺省取系统时刻。
+    """
     logger = get_logger("Storage")
+    now_ms = wall_now_ms if wall_now_ms is not None else (lambda: int(time.time() * 1000))
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(path)
         conn.row_factory = sqlite3.Row
+        # 只有老库要升级（版本 0 < 当前 < 目标）才先备份；全新库没有旧数据可保，直接建表
+        version = _schema_version(conn)
+        if 0 < version < len(_MIGRATIONS):
+            _backup_before_migration(conn, path, len(_MIGRATIONS), now_ms())
         _apply_migrations(conn)
         return LocalStore(conn)
     except (sqlite3.Error, OSError) as exc:

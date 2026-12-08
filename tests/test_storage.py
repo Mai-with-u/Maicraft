@@ -225,3 +225,87 @@ def test_commitments_rules_world_facts(tmp_path: Path) -> None:
 def test_open_failure_returns_none(tmp_path: Path) -> None:
     # 目录路径当数据库文件，打开必然失败
     assert open_local_store(tmp_path) is None
+
+
+# ----- 迁移前备份 -----
+
+def make_v2_db(path: Path) -> None:
+    """造一个停在版本 2、带一行旧结构数据的库：activity_usage 只有 v3 之前的旧列。"""
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO schema_migrations(version, applied_at_ms) VALUES (1, 0), (2, 0);
+            CREATE TABLE activity_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                at_ms INTEGER NOT NULL
+            );
+            INSERT INTO activity_usage(model, prompt_tokens, at_ms) VALUES ('test-model', 11, 1234);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_upgrade_backs_up_old_schema_before_migration(tmp_path: Path) -> None:
+    db_path = tmp_path / "maicraft.db"
+    make_v2_db(db_path)
+    store = open_local_store(db_path, wall_now_ms=lambda: 1700000000000)
+    assert store is not None
+    backup = tmp_path / "backups" / "maicraft-pre-v3-1700000000000.db"
+    assert backup.exists()
+    # 备份里是旧结构：activity_usage 没有 v3 新增的列，且数据行还在
+    snapshot = sqlite3.connect(backup)
+    try:
+        columns = {row[1] for row in snapshot.execute("PRAGMA table_info(activity_usage)")}
+        assert "cache_hit_tokens" not in columns
+        rows = snapshot.execute("SELECT model, prompt_tokens FROM activity_usage").fetchall()
+        assert rows == [("test-model", 11)]
+    finally:
+        snapshot.close()
+    # 库本体已升到 v3
+    versions = [row["version"] for row in store.query("SELECT version FROM schema_migrations ORDER BY version")]
+    assert versions == [1, 2, 3]
+    store.close()
+
+
+def test_unwritable_backup_dir_warns_and_migration_proceeds(tmp_path: Path) -> None:
+    db_path = tmp_path / "maicraft.db"
+    make_v2_db(db_path)
+    # backups 被一个同名文件占着，目录建不出来，备份必然失败
+    (tmp_path / "backups").write_text("")
+    store = open_local_store(db_path)
+    assert store is not None
+    versions = [row["version"] for row in store.query("SELECT version FROM schema_migrations ORDER BY version")]
+    assert versions == [1, 2, 3]
+    store.close()
+
+
+def test_backup_retention_keeps_only_recent_five(tmp_path: Path) -> None:
+    db_path = tmp_path / "maicraft.db"
+    make_v2_db(db_path)
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    for stamp in range(1000000000001, 1000000000006):
+        (backup_dir / f"maicraft-pre-v3-{stamp}.db").write_text("")
+    open_local_store(db_path, wall_now_ms=lambda: 1700000000000).close()
+    names = sorted(path.name for path in backup_dir.glob("*.db"))
+    # 6 份里留最新的 5 份，时间戳最小的一份被删
+    assert len(names) == 5
+    assert "maicraft-pre-v3-1000000000001.db" not in names
+    assert "maicraft-pre-v3-1700000000000.db" in names
+
+
+def test_fresh_database_creates_no_backup(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.close()
+    assert not (tmp_path / "backups").exists()
