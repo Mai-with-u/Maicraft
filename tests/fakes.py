@@ -769,3 +769,84 @@ class FakeOnlineAgent:
     @property
     def is_quiet(self) -> bool:
         return self.quiet
+
+
+class FakeRecallSource:
+    """recall 工具的一路结果来源假件：返回预设的命中并记下每次查询参数。"""
+
+    def __init__(self, hits: list[Any] | None = None, error: Exception | None = None) -> None:
+        self.hits = hits or []
+        self.error = error
+        self.queries: list[tuple[str, str, int | None, int]] = []
+
+    async def search(self, query: str, player: str, since_ms: int | None, limit: int) -> list[Any]:
+        self.queries.append((query, player, since_ms, limit))
+        if self.error is not None:
+            raise self.error
+        return list(self.hits)
+
+
+class FakeMaigoReporter:
+    """MaiGO 上报钩子假件：记下每次 report_* 调用的参数，供 agent 上报点断言。"""
+
+    def __init__(self) -> None:
+        self.speeches: list[tuple[str, str, str, str, bool]] = []
+        self.joined: list[tuple[str, str]] = []
+        self.left: list[tuple[str, str]] = []
+        self.milestones: list[tuple[str, str]] = []
+        self.save_ids: list[str] = []
+        self.error: Exception | None = None
+
+    def report_speech(self, direction: str, sender_name: str, sender_id: str, text: str, private: bool) -> None:
+        if self.error is not None:
+            raise self.error
+        self.speeches.append((direction, sender_name, sender_id, text, private))
+
+    def report_player_joined(self, player_name: str, player_uuid: str) -> None:
+        self.joined.append((player_name, player_uuid))
+
+    def report_player_left(self, player_name: str, player_uuid: str) -> None:
+        self.left.append((player_name, player_uuid))
+
+    def report_milestone(self, summary: str, save_id: str) -> None:
+        self.milestones.append((summary, save_id))
+
+    def session_note_save_id(self, save_id: str) -> None:
+        self.save_ids.append(save_id)
+
+
+class FakeMaigoSessionHooks:
+    """MaiGO 场次钩子假件：记下 session_begin / session_end 的调用次数与次序。"""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def session_begin(self) -> None:
+        self.calls.append("begin")
+
+    async def session_end(self) -> None:
+        self.calls.append("end")
+
+
+class FakeMaigoHttp(ScriptedControlHttp):
+    """MaiGO 接口的假 HTTP 层：按去掉查询串的路径找回复，requests 里记下完整 URL（含查询串）。
+
+    reply() 设固定回复，script() 按次序入队同一（method, path）的多个回复。
+    """
+
+    async def send(
+        self, method: str, url: str, json_body: dict[str, Any] | None, headers: dict[str, str]
+    ) -> tuple[int, str]:
+        self.requests.append((method, url, json_body, dict(headers)))
+        if self.send_error is not None:
+            raise self.send_error
+        path = url.split("?", 1)[0].split("://", 1)[-1]
+        path = path[path.index("/") :] if "/" in path else "/"
+        scripted = self._scripted.get((method, path))
+        if scripted:
+            status_code, text = scripted.pop(0) if len(scripted) > 1 else scripted[0]
+            return status_code, text
+        fixed = self.replies.get((method, path))
+        if fixed is None:
+            raise RuntimeError(f"假 HTTP 层没有为 {method} {path} 准备回复")
+        return fixed
