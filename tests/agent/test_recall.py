@@ -12,10 +12,10 @@ NOW_MS = 1_700_000_000_000
 _DAY_MS = 24 * 60 * 60 * 1000
 
 
-def _search(store_path: Path, arguments: dict, *, now_ms: int = NOW_MS) -> str:
+async def _search(store_path: Path, arguments: dict, *, now_ms: int = NOW_MS) -> str:
     source = LocalRecallSource(open_local_store(store_path))
     search = RecallSearch([source], now_ms=lambda: now_ms)
-    return search.run(arguments)
+    return await search.run(arguments)
 
 
 def test_tool_definition_requires_query_and_lists_optional_parameters() -> None:
@@ -26,7 +26,7 @@ def test_tool_definition_requires_query_and_lists_optional_parameters() -> None:
     assert set(properties) == {"query", "player", "days", "limit"}
 
 
-def test_keyword_searches_across_tables_sorted_newest_first(tmp_path: Path) -> None:
+async def test_keyword_searches_across_tables_sorted_newest_first(tmp_path: Path) -> None:
     store = open_local_store(tmp_path / "maicraft.db")
     store.record_chat("in", "Steve", "uuid-steve", "我在找钻石", False, NOW_MS - 1000)
     store.record_milestone("milestone", "帮 Steve 找到了钻石", NOW_MS - 500)
@@ -37,7 +37,7 @@ def test_keyword_searches_across_tables_sorted_newest_first(tmp_path: Path) -> N
     store.add_world_fact("save-1", "村口铁匠铺箱子里有钻石", NOW_MS - 200)
     store.close()
 
-    text = _search(tmp_path / "maicraft.db", {"query": "钻石"})
+    text = await _search(tmp_path / "maicraft.db", {"query": "钻石"})
     assert "查到 6 条" in text
     # 每条带来源与时间，且整体时间新到旧
     assert "[要事]" in text and "[聊天]" in text and "[目标]" in text
@@ -46,19 +46,19 @@ def test_keyword_searches_across_tables_sorted_newest_first(tmp_path: Path) -> N
     assert positions == sorted(positions)
 
 
-def test_keyword_requires_every_word(tmp_path: Path) -> None:
+async def test_keyword_requires_every_word(tmp_path: Path) -> None:
     path = tmp_path / "maicraft.db"
     store = open_local_store(path)
     store.record_chat("in", "Steve", "uuid-steve", "我去挖钻石", False, NOW_MS)
     store.record_chat("in", "Alex", "uuid-alex", "我去挖铁矿", False, NOW_MS)
     store.close()
 
-    text = _search(path, {"query": "挖 钻石"})
+    text = await _search(path, {"query": "挖 钻石"})
     assert "查到 1 条" in text and "钻石" in text
     assert "铁矿" not in text
 
 
-def test_player_filter_by_former_name_includes_card_chats_and_commitments(tmp_path: Path) -> None:
+async def test_player_filter_by_former_name_includes_card_chats_and_commitments(tmp_path: Path) -> None:
     path = tmp_path / "maicraft.db"
     store = open_local_store(path)
     # Steve 曾用名 OldSteve：先用旧名进服，改名后再说一句话
@@ -69,28 +69,28 @@ def test_player_filter_by_former_name_includes_card_chats_and_commitments(tmp_pa
     store.add_commitment("uuid-steve", "帮他修屋顶", NOW_MS - 300)
     store.close()
 
-    text = _search(path, {"query": "家", "player": "OldSteve"})
+    text = await _search(path, {"query": "家", "player": "OldSteve"})
     assert "[聊天]" in text and "家在哪" in text
     assert "[玩家名册]" in text and "曾用名 OldSteve" in text
     assert "别理他" not in text and "Alex" not in text
-    commitment = _search(path, {"query": "修屋顶", "player": "OldSteve"})
+    commitment = await _search(path, {"query": "修屋顶", "player": "OldSteve"})
     assert "[约定]" in commitment and "帮他修屋顶" in commitment
 
 
-def test_player_filter_by_uuid_and_unknown_player(tmp_path: Path) -> None:
+async def test_player_filter_by_uuid_and_unknown_player(tmp_path: Path) -> None:
     path = tmp_path / "maicraft.db"
     store = open_local_store(path)
     store.record_player_seen("Steve", NOW_MS, uuid="uuid-steve")
     store.record_chat("in", "Steve", "uuid-steve", "你好", False, NOW_MS - 100)
     store.close()
 
-    by_uuid = _search(path, {"query": "你好", "player": "uuid-steve"})
+    by_uuid = await _search(path, {"query": "你好", "player": "uuid-steve"})
     assert "[聊天]" in by_uuid
-    unknown = _search(path, {"query": "你好", "player": "没有这人"})
+    unknown = await _search(path, {"query": "你好", "player": "没有这人"})
     assert "没查到" in unknown
 
 
-def test_days_window_and_limit(tmp_path: Path) -> None:
+async def test_days_window_and_limit(tmp_path: Path) -> None:
     path = tmp_path / "maicraft.db"
     store = open_local_store(path)
     for index in range(5):
@@ -99,30 +99,70 @@ def test_days_window_and_limit(tmp_path: Path) -> None:
     store.record_milestone("milestone", "更早的钻石交易", NOW_MS - 10 * _DAY_MS)
     store.close()
 
-    windowed = _search(path, {"query": "钻石", "days": 3})
+    windowed = await _search(path, {"query": "钻石", "days": 3})
     assert "查到 3 条" in windowed
     assert "更早的钻石交易" not in windowed
 
-    limited = _search(path, {"query": "钻石", "limit": 2})
+    limited = await _search(path, {"query": "钻石", "limit": 2})
     assert "查到 2 条" in limited
 
 
-def test_empty_query_argument_and_empty_result_messages(tmp_path: Path) -> None:
+async def test_empty_query_argument_and_empty_result_messages(tmp_path: Path) -> None:
     path = tmp_path / "maicraft.db"
-    assert "需要参数 query" in _search(path, {})
-    assert "没查到相关记忆" in _search(path, {"query": "完全不存在的词"})
+    assert "需要参数 query" in await _search(path, {})
+    assert "没查到相关记忆" in await _search(path, {"query": "完全不存在的词"})
 
 
-def test_store_unavailable_degrades_to_notice(tmp_path: Path) -> None:
+async def test_store_unavailable_degrades_to_notice(tmp_path: Path) -> None:
     search = RecallSearch([LocalRecallSource(None)], now_ms=lambda: NOW_MS)
-    assert "记忆查询暂不可用" in search.run({"query": "钻石"})
+    assert "记忆查询暂不可用" in await search.run({"query": "钻石"})
 
 
-def test_query_error_degrades_to_notice_and_does_not_raise(tmp_path: Path) -> None:
+async def test_query_error_degrades_to_notice_and_does_not_raise(tmp_path: Path) -> None:
     path = tmp_path / "maicraft.db"
     store = open_local_store(path)
     store.close()  # 关掉的连接一查就抛 sqlite3.Error
 
     source = LocalRecallSource(store)
     search = RecallSearch([source], now_ms=lambda: NOW_MS)
-    assert "记忆查询暂不可用" in search.run({"query": "钻石"})
+    assert "记忆查询暂不可用" in await search.run({"query": "钻石"})
+
+
+async def test_extra_source_hits_merge_with_local_and_sort_by_time(tmp_path: Path) -> None:
+    from maicraft.agent.recall import RecallHit
+    from tests.fakes import FakeRecallSource
+
+    path = tmp_path / "maicraft.db"
+    store = open_local_store(path)
+    store.record_milestone("goal", "本地挖到钻石", 1_699_000_000_000)
+    store.close()
+    extra = FakeRecallSource(
+        [RecallHit(source="MaiGO", at_ms=1_698_000_000_000, text="MaiGO 的钻石旧事", identity=("maigo", 7))]
+    )
+    search = RecallSearch([LocalRecallSource(open_local_store(path)), extra], now_ms=lambda: NOW_MS)
+
+    text = await search.run({"query": "钻石"})
+
+    assert "[本地]" not in text
+    assert "[要事]" in text and "本地挖到钻石" in text
+    assert "[MaiGO]" in text and "MaiGO 的钻石旧事" in text
+    # 按时间新到旧：本地的在前
+    assert text.index("本地挖到钻石") < text.index("MaiGO 的钻石旧事")
+    # 参数透传给每一路来源
+    assert extra.queries == [("钻石", "", None, 20)]
+
+
+async def test_broken_extra_source_skipped_local_results_still_come_back(tmp_path: Path) -> None:
+    from tests.fakes import FakeRecallSource
+
+    path = tmp_path / "maicraft.db"
+    store = open_local_store(path)
+    store.record_milestone("goal", "本地挖到钻石", 1_699_000_000_000)
+    store.close()
+    extra = FakeRecallSource(error=RuntimeError("MaiGO 炸了"))
+    search = RecallSearch([LocalRecallSource(open_local_store(path)), extra], now_ms=lambda: NOW_MS)
+
+    text = await search.run({"query": "钻石"})
+
+    assert "本地挖到钻石" in text
+    assert "记忆查询暂不可用" not in text

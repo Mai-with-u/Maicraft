@@ -10,12 +10,13 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
 
 from maicraft.config import MaicraftConfig
+from maicraft.maigo_adapter import MaigoEventReporter
 from maicraft.openai_client.llm_request import LLMClient
 from maicraft.storage import LocalStore
 from maicraft.utils.logger import get_logger
@@ -45,7 +46,7 @@ from .mod_protocol import (
 )
 from .notes import Notes
 from .presence import PresenceTracker, online_player_names_of, online_players_of, player_name_of, player_uuid_of
-from .recall import LocalRecallSource, RecallSearch
+from .recall import LocalRecallSource, RecallSearch, RecallSource
 from .skills import SkillCatalog
 from .wake_queue import WakeQueue
 from .wake_rules import body_event as body_event_rule
@@ -120,6 +121,8 @@ class Agent:
         memory: MemoryService,
         notes: Notes,
         store: LocalStore | None = None,
+        maigo: MaigoEventReporter | None = None,
+        extra_recall_sources: Sequence[RecallSource] = (),
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -127,6 +130,8 @@ class Agent:
 
         默认时钟取事件循环的时刻（``_loop_time_s``），因此构造要在运行中的事件循环里做，
         在循环外构造会 RuntimeError；注入 ``clock`` 则不受此限制。
+        ``maigo`` 是联动部署时的 MaiGO 上报钩子（与本地落库同源顺带上报），单独部署时不给。
+        ``extra_recall_sources`` 是查记忆工具的额外结果来源（联动时注入 MaiGO 一路）。
         """
         self._config = config
         self._llm = llm
@@ -136,13 +141,15 @@ class Agent:
         self._notes = notes
         # 本地 SQLite 存储；打不开时是 None，活动记录与玩家名册这次不落库
         self._local_store = store
+        # MaiGO 上报钩子；单独部署时是 None，所有上报点都不动作
+        self._maigo = maigo
         self._clock: Callable[[], float] = clock if clock is not None else self._loop_time_s
         self._sleep = sleep
 
         self._store = ContextStore()
         self._skills = SkillCatalog(mod)
-        # 查记忆工具：目前只接本地 SQLite 一路结果来源；本地库打不开时查询降级成一句说明
-        recall = RecallSearch([LocalRecallSource(store)], now_ms=self._now_ms)
+        # 查记忆工具：本地 SQLite 一路加注入的额外来源；本地库打不开时查询降级成一句说明
+        recall = RecallSearch([LocalRecallSource(store), *extra_recall_sources], now_ms=self._now_ms)
         self._local_tools = LocalTools(notes, self._skills, self._store, recall)
         self._wake_queue = WakeQueue()
         self._registry = GoalRegistry()
@@ -207,6 +214,15 @@ class Agent:
             action(self._local_store)
         except sqlite3.Error as exc:
             logger.warning(f"写本地库失败（{description}）：{type(exc).__name__}: {exc}")
+
+    def _maigo_report(self, description: str, action: Callable[[MaigoEventReporter], None]) -> None:
+        """联动部署时把同一件事顺带报给 MaiGO；没启用或钩子出错都不影响主循环。"""
+        if self._maigo is None:
+            return
+        try:
+            action(self._maigo)
+        except Exception as exc:  # noqa: BLE001 - 上报失败不影响游戏
+            logger.warning(f"MaiGO 上报失败（{description}）：{type(exc).__name__}: {exc}")
 
     def _remember_players_online(self, scene_data: dict[str, Any]) -> None:
         """把 scene 里的在线玩家记进名册：现名、首见与末见机械维护。"""
@@ -827,11 +843,10 @@ class Agent:
         if reply.ok and self._is_outgoing_chat(arguments):
             goal = arguments["goal"]
             parameters = goal.get("parameters")
-            self._record_chat(
-                "out",
-                text=str(parameters.get("message") or ""),
-                private=bool(goal.get("target")),
-            )
+            text = str(parameters.get("message") or "")
+            private = bool(goal.get("target"))
+            self._record_chat("out", text=text, private=private)
+            self._maigo_report("聊天", lambda m: m.report_speech("out", "", "", text, private))
         self._after_execute(reply)
         return self._reply_content(reply, EXECUTE, arguments, call_id)
 
@@ -873,6 +888,7 @@ class Agent:
             self._after_execute(reply)
             if reply.ok:
                 self._record_chat("out", text=chunk, private=False)
+                self._maigo_report("聊天", lambda m, chunk=chunk: m.report_speech("out", "", "", chunk, False))
             pieces.append(f"第 {index} 句：{json_text(reply.raw)}")
             if not reply.ok:
                 pieces.append(f"第 {index} 句没有发出去，后面的句子不再发。")
@@ -941,6 +957,7 @@ class Agent:
         if change is None:
             return
         self._notes.use_world(change.after.id)
+        self._maigo_report("存档", lambda m: m.session_note_save_id(change.after.id))
         if change.switched:
             self._registry.clear_finished()
             self._need_opening = True
@@ -970,10 +987,14 @@ class Agent:
         # 其余（resumed、在跑）不推内容
 
     async def _report_milestone(self, run: GoalRun) -> None:
+        summary = f"{goal_label(run)}：{run.summary}"
         try:
-            await self._memory.report_event("milestone", f"{goal_label(run)}：{run.summary}")
+            await self._memory.report_event("milestone", summary)
         except Exception as exc:  # noqa: BLE001 - 记忆服务不在时不影响目标收尾
             logger.warning(f"上报里程碑失败：{type(exc).__name__}: {exc}")
+        current_world = self._world.current
+        save_id = current_world.id if current_world is not None else ""
+        self._maigo_report("里程碑", lambda m: m.report_milestone(summary, save_id))
 
     async def _on_goal_gone(self, goal_id: int, reason: str) -> None:
         self._registry.mark_gone(goal_id, reason)
@@ -1008,6 +1029,7 @@ class Agent:
         if name and self._presence.joined(name) and self._quiet:
             self._set_quiet(False)
         self._remember_player_seen(name, player_uuid_of(event))
+        self._maigo_report("玩家进出", lambda m: m.report_player_joined(name, player_uuid_of(event)))
         decision = player_joined_rule(name or "（事件里没写名字）")
         self._wake_queue.push_wake(decision.message)
         self._notify()
@@ -1018,6 +1040,7 @@ class Agent:
         if name and self._presence.left(name):
             self._set_quiet(True)
         self._remember_player_seen(name, player_uuid_of(event))
+        self._maigo_report("玩家进出", lambda m: m.report_player_left(name, player_uuid_of(event)))
         decision = player_left_rule(name or "（事件里没写名字）")
         self._wake_queue.push_carry(decision.message)
 
@@ -1081,6 +1104,12 @@ class Agent:
                     continue
                 self._record_chat(
                     "in", sender=message.sender, sender_id=message.sender_id, text=message.text, private=message.private
+                )
+                self._maigo_report(
+                    "聊天",
+                    lambda m, message=message: m.report_speech(
+                        "in", message.sender, message.sender_id, message.text, message.private
+                    ),
                 )
                 self._chat_filter.add(message)
             if read.page.events:

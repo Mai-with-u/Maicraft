@@ -42,7 +42,8 @@ def recall_tool_definition() -> dict[str, Any]:
         "function": {
             "name": "recall",
             "description": (
-                "查本地记忆与活动记录：游戏里说过的话、目标的开始与结果、上报的要事、"
+                "查记忆与活动记录（本地库；联动部署时同时查 MaiGO 一路）："
+                "游戏里说过的话、目标的开始与结果、上报的要事、"
                 "约定、规矩、世界事实、玩家名册。按关键词在各处文字里搜，"
                 "可按玩家和最近天数收窄；结果按时间新到旧给出，每条带来源与时间。"
             ),
@@ -79,7 +80,7 @@ class RecallHit:
 class RecallSource(Protocol):
     """recall 工具的一个结果来源。"""
 
-    def search(self, query: str, player: str, since_ms: int | None, limit: int) -> list[RecallHit]:
+    async def search(self, query: str, player: str, since_ms: int | None, limit: int) -> list[RecallHit]:
         """按条件搜一遍，返回命中（每路来源各返回至多 ``limit`` 条）。"""
         ...
 
@@ -90,7 +91,7 @@ class LocalRecallSource:
     def __init__(self, store: LocalStore | None) -> None:
         self._store = store
 
-    def search(self, query: str, player: str, since_ms: int | None, limit: int) -> list[RecallHit]:
+    async def search(self, query: str, player: str, since_ms: int | None, limit: int) -> list[RecallHit]:
         """六张表加玩家名册各搜一遍：关键词逐表过滤，玩家过滤只作用在带玩家信息的表。"""
         if self._store is None:
             raise RuntimeError("本地数据库不可用")
@@ -283,23 +284,23 @@ class LocalRecallSource:
 class RecallSearch:
     """执行一次 recall 查询：向各结果来源要命中，合并去重、按时间排序后拼成给模型的文字。
 
-    来源在构造时注入：目前只接本地 SQLite 一路；接入 MaiGO 召回时往 ``sources``
-    里再加一路即可，查询的拼装与降级都在这里统一处理。
+    来源在构造时注入：本地 SQLite 一路总是有；联动部署时再注入 MaiGO 一路
+    （它不可用时自己回空），查询的拼装与降级都在这里统一处理。
     """
 
     def __init__(self, sources: Sequence[RecallSource], *, now_ms: Callable[[], int]) -> None:
         self._sources = list(sources)
         self._now_ms = now_ms
 
-    def run(self, arguments: dict[str, Any]) -> str:
+    async def run(self, arguments: dict[str, Any]) -> str:
         """执行一次查询，返回给模型看的文字；任何异常都变成一句"暂不可用"，不打断那一轮。"""
         try:
-            return self._run(arguments)
+            return await self._run(arguments)
         except Exception as exc:  # noqa: BLE001 - 工具结果是一段文字，异常不许打断模型的这一轮
             logger.warning(f"recall 查询失败：{type(exc).__name__}: {exc}")
             return "记忆查询暂不可用：本地记忆这次查不了。"
 
-    def _run(self, arguments: dict[str, Any]) -> str:
+    async def _run(self, arguments: dict[str, Any]) -> str:
         query = str(arguments.get("query") or "").strip()
         if not query:
             return "recall 需要参数 query：想查的关键词或问句。"
@@ -308,12 +309,22 @@ class RecallSearch:
         limit = _clamp_limit(arguments.get("limit"))
         hits: list[RecallHit] = []
         seen: set[tuple[str, int]] = set()
+        failed_sources = 0
         for source in self._sources:
-            for hit in source.search(query, player, since_ms, limit):
+            try:
+                source_hits = await source.search(query, player, since_ms, limit)
+            except Exception as exc:  # noqa: BLE001 - 一路来源坏掉不拖垮其余来源
+                logger.warning(f"recall 的一路来源查询失败，这一路跳过：{type(source).__name__}: {exc}")
+                failed_sources += 1
+                continue
+            for hit in source_hits:
                 if hit.identity in seen:
                     continue
                 seen.add(hit.identity)
                 hits.append(hit)
+        if not hits and failed_sources == len(self._sources):
+            # 所有来源都查不了：按整体不可用处理，不冒充"没查到"
+            raise RuntimeError(f"全部 {len(self._sources)} 路来源都查询失败")
         hits.sort(key=lambda hit: -hit.at_ms)
         hits = hits[:limit]
         if not hits:

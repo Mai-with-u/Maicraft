@@ -103,7 +103,7 @@ class LocalTools:
         if name == "retrieve":
             return self._retrieve_tool(str(arguments.get("handle") or ""))
         if name == "recall":
-            return self._recall.run(arguments)
+            return await self._recall.run(arguments)
         return f"没有名为 {name} 的本地工具。"
 
     def _notes_tool(self, arguments: dict[str, Any]) -> str:

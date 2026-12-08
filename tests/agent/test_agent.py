@@ -73,6 +73,8 @@ class Harness:
         config: MaicraftConfig | None = None,
         call: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
         store: Any | None = None,
+        maigo: Any | None = None,
+        extra_recall_sources: list[Any] | None = None,
     ) -> None:
         self.clock = ManualClock()
         self.sleep_calls: list[float] = []
@@ -82,6 +84,7 @@ class Harness:
         self.endpoint = FakeModEndpoint(self.mod)
         self.notes = Notes(tmp_path / "notes")
         self.store = store
+        self.maigo = maigo
         if call is None:
 
             async def call(name: str, arguments: dict[str, Any]) -> Any:
@@ -102,6 +105,8 @@ class Harness:
             memory=_NoMemory(),  # type: ignore[arg-type]
             notes=self.notes,
             store=store,
+            maigo=maigo,
+            extra_recall_sources=extra_recall_sources or [],
             clock=self.clock,
             sleep=sleep,
         )
