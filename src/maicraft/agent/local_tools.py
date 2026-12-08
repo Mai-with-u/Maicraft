@@ -1,4 +1,4 @@
-"""程序自己加给模型的四个本地工具：笔记、读技能、取回收起的结果、查记忆。
+"""程序自己加给模型的八个本地工具：笔记、读技能、取回收起的结果、查记忆、四个记忆写入。
 
 它们不走 mod，直接读程序自己的状态；工具定义用 OpenAI 的 function 格式，
 和 mod 的四个工具放在一起交给模型。调用结果一律返回给模型看的文字，不抛异常。
@@ -10,17 +10,18 @@ from typing import Any
 
 from .context import ContextStore
 from .goal_registry import json_text
+from .memory_tools import MEMORY_TOOL_NAMES, MemoryTools, memory_tool_definitions
 from .notes import Notes
 from .recall import RecallSearch, recall_tool_definition
 from .skills import SkillCatalog
 
 __all__ = ["LOCAL_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
 
-LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall")
+LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", *MEMORY_TOOL_NAMES)
 
 
 def local_tool_definitions() -> list[dict[str, Any]]:
-    """三个本地工具的 OpenAI 工具格式定义。"""
+    """全部本地工具的 OpenAI 工具格式定义。"""
     return [
         {
             "type": "function",
@@ -83,19 +84,30 @@ def local_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         recall_tool_definition(),
+        *memory_tool_definitions(),
     ]
 
 
 class LocalTools:
-    """执行四个本地工具调用，返回给模型看的文字。"""
+    """执行本地工具调用，返回给模型看的文字。"""
 
-    def __init__(self, notes: Notes, skills: SkillCatalog, store: ContextStore, recall: RecallSearch) -> None:
+    def __init__(
+        self,
+        notes: Notes,
+        skills: SkillCatalog,
+        store: ContextStore,
+        recall: RecallSearch,
+        memory: MemoryTools,
+    ) -> None:
         self._notes = notes
         self._skills = skills
         self._store = store
         self._recall = recall
+        self._memory = memory
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
+        if name in MEMORY_TOOL_NAMES:
+            return await self._memory.call(name, arguments)
         if name == "notes":
             return self._notes_tool(arguments)
         if name == "read_skill":

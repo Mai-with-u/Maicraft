@@ -6,6 +6,7 @@ from pathlib import Path
 
 from maicraft.agent.context import ContextStore
 from maicraft.agent.local_tools import LOCAL_TOOL_NAMES, LocalTools, local_tool_definitions
+from maicraft.agent.memory_tools import MemoryTools
 from maicraft.agent.notes import Notes
 from maicraft.agent.recall import LocalRecallSource, RecallSearch
 from maicraft.agent.skills import SkillCatalog
@@ -16,7 +17,8 @@ def _tools(tmp_path: Path, store: object | None = None) -> LocalTools:
     notes = Notes(tmp_path / "notes")
     catalog = SkillCatalog(FakeModEndpoint(FakeMod()))
     recall = RecallSearch([LocalRecallSource(store)], now_ms=lambda: 1_000_000_000_000)
-    return LocalTools(notes, catalog, ContextStore(), recall)
+    memory = MemoryTools(None, get_save_id=lambda: "", now_ms=lambda: 1_000_000_000_000)
+    return LocalTools(notes, catalog, ContextStore(), recall, memory)
 
 
 def test_local_tool_definitions_names_and_parameters() -> None:
@@ -61,7 +63,11 @@ async def test_read_skill_returns_text(tmp_path: Path) -> None:
     catalog = SkillCatalog(FakeModEndpoint(FakeMod()))
     await catalog.refresh()
     tools = LocalTools(
-        notes, catalog, ContextStore(), RecallSearch([LocalRecallSource(None)], now_ms=lambda: 1_000_000_000_000)
+        notes,
+        catalog,
+        ContextStore(),
+        RecallSearch([LocalRecallSource(None)], now_ms=lambda: 1_000_000_000_000),
+        MemoryTools(None, get_save_id=lambda: "", now_ms=lambda: 1_000_000_000_000),
     )
     result = await tools.call("read_skill", {"name": "survival-opening"})
     assert "生存开局" in result
@@ -72,7 +78,13 @@ async def test_retrieve_returns_kept_text_or_explanation(tmp_path: Path) -> None
     store = ContextStore()
     notes = Notes(tmp_path / "notes")
     recall = RecallSearch([LocalRecallSource(None)], now_ms=lambda: 1_000_000_000_000)
-    tools = LocalTools(notes, SkillCatalog(FakeModEndpoint(FakeMod())), store, recall)
+    tools = LocalTools(
+        notes,
+        SkillCatalog(FakeModEndpoint(FakeMod())),
+        store,
+        recall,
+        MemoryTools(None, get_save_id=lambda: "", now_ms=lambda: 1_000_000_000_000),
+    )
     long_text = "很长" * 20000
     handle = store.keep("observe", {}, long_text, call_id="call-1")
     assert handle == "r1"

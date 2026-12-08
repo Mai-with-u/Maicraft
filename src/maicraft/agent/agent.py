@@ -30,6 +30,7 @@ from .goal_registry import GoalRegistry, goal_label, json_text
 from .goal_watch import GoalWatch
 from .local_tools import LOCAL_TOOL_NAMES, LocalTools, local_tool_definitions
 from .memory_service import MemoryService
+from .memory_tools import MemoryTools
 from .mod_protocol import (
     AWAITING_ANSWER,
     EXECUTE,
@@ -151,7 +152,8 @@ class Agent:
         self._skills = SkillCatalog(mod)
         # 查记忆工具：本地 SQLite 一路加注入的额外来源；本地库打不开时查询降级成一句说明
         recall = RecallSearch([LocalRecallSource(store), *extra_recall_sources], now_ms=self._now_ms)
-        self._local_tools = LocalTools(notes, self._skills, self._store, recall)
+        memory_writer = MemoryTools(store, get_save_id=self._current_save_id, now_ms=self._now_ms)
+        self._local_tools = LocalTools(notes, self._skills, self._store, recall, memory_writer)
         self._wake_queue = WakeQueue()
         self._registry = GoalRegistry()
         self._world = WorldIdentity()
@@ -209,6 +211,11 @@ class Agent:
 
     def _now_ms(self) -> int:
         return int(self._clock() * 1000)
+
+    def _current_save_id(self) -> str:
+        """当前存档的编号；程序还没从 mod 的 world 认出存档时是空串。"""
+        current_world = self._world.current
+        return current_world.id if current_world is not None else ""
 
     def _write_store(self, description: str, action: Callable[[LocalStore], None]) -> None:
         """往本地库写一条活动记录；没有库（打不开降级）就跳过，写坏了只记日志不惊动主循环。"""
