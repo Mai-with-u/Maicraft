@@ -93,15 +93,38 @@ bearer_token = "与 mod 侧 serverBot.bearerToken 相同的字符串"
 
 ### `[llm]`：模型
 
+大模型调用走"连接 → 模型注册 → 用途档"三层配置：一条连接（`[[llm.providers]]`）服务多个模型；模型注册（`[[llm.models]]`）给每个模型起引擎内的名字，登记实际 API 标识、价格与上下文窗口；用途档（`[llm.profiles.*]`）声明每个用途按顺序用哪几个模型——第一个是主模型，其余是失败时依次回退的备用模型。`agent` 是主循环的工具调用档，`digest` 是整理、记忆提炼等提炼类调用的小档。
+
 ```toml
-[llm]
-model = "你用的模型"
-api_key = "API 密钥"
-base_url = ""            # 用 OpenAI 官方接口就留空
-supports_vision = false  # 模型能看图就改 true
+[[llm.providers]]
+name = "default"
+base_url = "https://api.example.com/v1"  # 本地模型（Ollama、LM Studio 等）也提供 OpenAI 兼容接口，同样填这里
+api_key = "API 密钥"                     # 无鉴权的端点留空
+
+[[llm.models]]
+name = "main"                       # 模型注册名，被下面用途档的 model_list 引用
+model_identifier = "deepseek-chat"  # 实际发给端点的 model 字段
+provider = "default"
+visual = false                      # 模型能看图就改 true
+# 价格按每百万 token 填：price_in 输入价、price_out 输出价。
+# cache = "none" 全价记账；"hit_discount" 分段记账（缓存命中按 cache_price_in、未命中按 price_in），
+# 用 DeepSeek 等缓存价差大的模型时选 hit_discount 并填 cache_price_in。
+# 注意：cache = "none" 却填了非 0 的 cache_price_in，启动时校验直接报错。
+price_in = 2.0
+price_out = 8.0
+cache = "hit_discount"
+cache_price_in = 0.2
+
+[llm.profiles.agent]
+model_list = ["main"]    # agent 主档：主循环的工具调用轮次
+temperature = 0.3
+
+[llm.profiles.digest]
+model_list = ["main"]    # digest 提炼档：整理轮、记忆提炼等提炼类调用
+temperature = 0.3
 ```
 
-必须填 `model` 和 `api_key`，否则没法运行。
+至少要有一个 provider；`model_list` 引用的模型注册名必须已在 `[[llm.models]]` 登记、且它的 `provider` 指向已配置的连接，否则启动报错。其余字段（重试、慢调用告警阈值、放弃等待、思考强度）模板里有注释，一般不用动，逐键说明见 `config-template.toml`。
 
 ### `[server_bot]`：服务端模式的运行参数
 

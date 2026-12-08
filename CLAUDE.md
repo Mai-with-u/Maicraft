@@ -43,11 +43,19 @@ src/maicraft/
 │   ├── mod_facts.py         # 解析目标结果里的连锁挖矿统计与取材留坑回填事实
 │   ├── recall.py            # 查记忆工具 recall：按关键词、玩家、时间窗搜本地库的活动记录与记忆，可注入结果来源
 │   └── prompts/system.md    # 给模型看的系统提示词
-├── openai_client/
-│   ├── llm_request.py       # 调用 OpenAI 兼容接口：单次请求、重试、图片处理
-│   ├── modelconfig.py       # 模型连接参数的简单载体
-│   ├── token_usage_manager.py  # token 用量记录：按模型落 JSON 文件，估算费用
-│   └── model_price.toml     # 用量费用估算用的价格表
+├── llm/                     # 大模型调用的统一通道：三层配置（连接/模型/用途档）与故障切换
+│   ├── __init__.py          # LLMClient 薄接缝：agent 主循环等调用点用 OpenAI 线协议 dict 进出
+│   ├── engine.py            # 调用引擎：按用途档的模型清单原序选型、单模型内重试、故障切换、慢调用告警
+│   ├── bootstrap.py         # 装配层：把三层配置解析成 provider 池、模型索引与用途档快照
+│   ├── payload.py           # 中立数据契约：引擎与厂商客户端之间厂商无关的请求/响应数据模型
+│   ├── errors.py            # 错误分类：客户端把底层失败翻译成分类异常，引擎按分类表驱动重试决策
+│   ├── clients/             # 厂商适配端调度表：按 client_type 构造客户端；openai/ 适配 OpenAI 兼容端点
+│   ├── observation.py       # 调用观测：用量账与调用明细落库（正文只留预览）
+│   ├── request_log.py       # 请求正文出库：一次调用的完整请求与响应写成按小时的 JSONL
+│   ├── prefix_guard.py      # 前缀守卫：相邻两次请求的稳定前缀被改写时记告警（服务端前缀缓存失效提示）
+│   ├── interrupt.py         # 主动中断：等待完整生成的同时让取消可靠地回收底层请求
+│   ├── reasoning.py         # 思考链分离：把推理模型的思考与最终响应内容拆开
+│   └── stall.py             # 流式停滞判据：连续一段时间没有输出块即判定上游挂死
 └── utils/
     └── logger.py            # 基于 loguru 的日志：configure_from_config 按配置挂控制台与文件输出（轮转、保留、压缩），get_logger 给各模块返回带模块名标注的日志接口
 ```
