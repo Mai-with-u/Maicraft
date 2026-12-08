@@ -27,11 +27,10 @@ from maicraft.agent.notes import Notes
 from maicraft.agent.skills import SkillCatalog
 from maicraft.config import ConfigValidationError, MaicraftConfig, load_config
 from maicraft.control_client import ControlClient, control_base_url
+from maicraft.llm import LLMClient
 from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
 from maicraft.maigo_client import MaigoClient
 from maicraft.mod_client import ModClient, ModUnavailable
-from maicraft.openai_client.llm_request import LLMClient
-from maicraft.openai_client.modelconfig import ModelConfig
 from maicraft.storage import LocalStore, open_local_store
 from maicraft.supervisor import Supervisor
 from maicraft.utils.logger import configure_from_config, get_logger
@@ -87,16 +86,7 @@ def build_maigo(config: MaicraftConfig) -> MaigoAdapter | None:
 
 def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None, maigo: MaigoAdapter | None) -> Agent:
     """按配置组装常驻主循环；与 mod 的连接由调用方持有，退出时负责关掉。"""
-    llm = LLMClient(
-        ModelConfig(
-            model_name=config.llm.model,
-            api_key=config.llm.api_key,
-            base_url=config.llm.base_url,
-            max_tokens=config.llm.max_tokens,
-            temperature=config.llm.temperature,
-            request_timeout_s=config.llm.request_timeout_s,
-        )
-    )
+    llm = LLMClient(config.llm, store=store, logs_dir=Path("logs"))
     notes = Notes(Path("data") / "notes")
     recall_sources = [maigo.recall_source()] if maigo is not None else []
     return Agent(

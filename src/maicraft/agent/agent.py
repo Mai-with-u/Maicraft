@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from maicraft.config import MaicraftConfig
+from maicraft.llm import LLMClient
 from maicraft.maigo_adapter import MaigoEventReporter
-from maicraft.openai_client.llm_request import LLMClient
 from maicraft.storage import LocalStore
 from maicraft.utils.logger import get_logger
 
@@ -273,24 +273,6 @@ class Agent:
         self._write_store(
             "目标记录",
             lambda store: store.record_goal_end(run.goal_id, ended_ms, clean_status, clean_summary),
-        )
-
-    def _record_usage(self, response: dict[str, Any]) -> None:
-        """一次模型调用的用量落活动记录；回复里没带用量就不记。"""
-        usage = response.get("usage")
-        if not isinstance(usage, dict):
-            return
-        model = str(response.get("model") or "")
-        now_ms = self._now_ms()
-        self._write_store(
-            "模型用量",
-            lambda store: store.record_usage(
-                model,
-                int(usage.get("prompt_tokens") or 0),
-                int(usage.get("completion_tokens") or 0),
-                int(usage.get("total_tokens") or 0),
-                now_ms,
-            ),
         )
 
     # ----- 运行 -----
@@ -766,7 +748,6 @@ class Agent:
             if response.get("success"):
                 # 下一次模型调用成功后，重叫醒的间隔归零
                 self._replay_delay_s = REPLAY_BASE_DELAY_S
-                self._record_usage(response)
                 return response
             error_kind = str(response.get("error_kind") or "unknown")
             if error_kind == "transient" and retries < len(LLM_RETRY_DELAYS_S):
@@ -938,7 +919,7 @@ class Agent:
             arguments=arguments,
             call_id=call_id,
         )
-        if reply.images and self._config.llm.supports_vision:
+        if reply.images and self._llm.is_profile_visual():
             text_part: dict[str, Any] = {"type": "text", "text": text}
             images = [{"type": "image_url", "image_url": {"url": _image_data_url(image)}} for image in reply.images]
             return [text_part, *images]

@@ -155,7 +155,15 @@ def test_build_memory_wraps_maigo_overlay_when_enabled() -> None:
 
 
 def test_build_agent_assembles_a_resident_agent() -> None:
-    config = MaicraftConfig.model_validate({"llm": {"api_key": "test-key"}})
+    config = MaicraftConfig.model_validate(
+        {
+            "llm": {
+                "providers": [{"name": "p1", "base_url": "http://x/v1", "api_key": "test-key"}],
+                "models": [{"name": "main", "model_identifier": "model-a", "provider": "p1"}],
+                "profiles": {"agent": {"model_list": ["main"]}, "digest": {"model_list": ["main"]}},
+            }
+        }
+    )
     mod, _fake = make_mod()
 
     # Agent 默认时钟取事件循环时刻，构造要在事件循环里做（与 main 的常驻路径一致）

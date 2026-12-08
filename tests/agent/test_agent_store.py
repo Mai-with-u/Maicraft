@@ -124,18 +124,45 @@ async def test_outgoing_chat_recorded(tmp_path: Path) -> None:
 
 
 async def test_model_usage_recorded(tmp_path: Path) -> None:
+    """一次成功的模型调用由引擎的观测出库写两行：用量账（activity_usage）与
+    调用明细（activity_llm_calls）；落账键用模型注册名。"""
+    from maicraft.llm import LLMClient
+    from maicraft.llm.payload import Response, Usage
+    from tests.fakes import FakeProviderClient, make_llm_config
+
     store = open_local_store(tmp_path / "maicraft.db")
     assert store is not None
-    harness = Harness(tmp_path, store=store, llm=ScriptedLLM([response_with_usage()]))
+    provider = FakeProviderClient(
+        [
+            Response(
+                success=True,
+                content=None,
+                usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+                finish_reason="stop",
+            )
+        ]
+    )
+    llm = LLMClient(
+        make_llm_config(),
+        store=store,
+        logs_dir=tmp_path / "logs",
+        client_factory=lambda cfg: provider,
+    )
+    harness = Harness(tmp_path, store=store, llm=llm)
     await harness.agent.begin_online_session()
     harness.start()
     try:
-        await until(lambda: len(harness.llm.calls) >= 1)
+        await until(lambda: len(provider.requests) >= 1)
         await until(lambda: len(harness.store_rows("activity_usage")) == 1)
         row = harness.store_rows("activity_usage")[0]
         assert row["model"] == "test-model"
         assert row["prompt_tokens"] == 100
         assert row["total_tokens"] == 120
+        calls = harness.store_rows("activity_llm_calls")
+        assert len(calls) == 1
+        assert calls[0]["model_name"] == "test-model"
+        assert calls[0]["success"] == 1
+        assert calls[0]["profile_name"] == "agent"
     finally:
         await harness.stop()
 
