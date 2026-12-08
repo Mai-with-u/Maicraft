@@ -1,6 +1,6 @@
 # 记忆与数据存储设计
 
-> 状态：**已实现**（本地存储与 MaiGO 联动均已落地；Amaidesu 历史数据迁移是本文唯一的计划章节）。本文描述的就是代码里的现状，表名、文件名、配置键与实现一致，可对照 `src/maicraft/storage.py` 核对。
+> 状态：**已实现**（本地存储、MaiGO 联动与 Amaidesu 历史数据迁移均已落地）。本文描述的就是代码里的现状，表名、文件名、配置键与实现一致，可对照 `src/maicraft/storage.py` 核对。
 >
 > 文中的"本项目"指 Maicraft 这个常驻程序。相邻仓库：MaiCraftMod（下称 mod）、MaiGO。
 
@@ -75,16 +75,22 @@ MaiGO 是同一团队的共享记忆服务：同一个角色在群聊、直播�
 
 被推翻并删除的旧结论：MaiGO 定位"可选的跨程序记忆交换方、只用常驻端接口、不接场次信令"——2026-12-07 的设计讨论定案联动是一等公民，场次（rehearsal 签出/心跳/签入）、经历上报、背景叠加全部接入，见上方契约文档。
 
-## 5. 计划：Amaidesu 历史数据一次性迁移
+## 5. 已实现：Amaidesu 历史数据一次性迁移
 
-角色此前在 Amaidesu（旧实现）里积累的玩家记忆要带过来，不然把老粉丝忘光。做一次性迁移工具，范围是五张表的内容按字段映射进本库：
+角色此前在 Amaidesu（旧实现）里积累的玩家记忆已经带了过来。迁移工具是 `src/maicraft/migrate_amaidesu.py`，命令行运行：
 
-| Amaidesu 的表 | 进本库哪里 |
-|---|---|
-| `game_players` | `players` |
-| `game_chat` | `activity_chat` |
-| `game_player_interactions` | `activity_chat` / 相关注释进 `players.note`（按字段映射定） |
-| `commitments` | `commitments` |
-| `minecraft_rules` | `rules` |
+```bash
+uv run python -m maicraft.migrate_amaidesu --source <amaidesu.db 路径> [--target <maicraft.db 路径>] [--dry-run]
+```
 
-字段映射在工具实现时细列。mod 的库不迁移、不依赖。
+`--target` 默认 `data/maicraft.db`；`--dry-run` 只统计要迁什么、不写目标库。目标库用 `import_sources`（版本 2 迁移建的来源追踪表，`source` + `source_row_id`）记下每条已导入的源行，**重复运行同一命令时已导入的源行直接跳过，不会重复导入**；跑完打印各表导入与跳过条数。Amaidesu 的库缺哪张源表就跳过那一段并提示。时间字段 Amaidesu 本来就是毫秒整数，只做类型核对，核对不过的行跳过并计数。迁移只写本地库，不碰 MaiGO 与 mod。mod 的库不迁移、不依赖。
+
+| Amaidesu 的表 | 进本库哪里 | 映射要点 |
+|---|---|---|
+| `game_players` | `players` | Amaidesu 按 (game, uuid) 记人，同一个 UUID 的多行合并成一人；现名取末见最晚的行，见过的其余名字进 `former_names`，`aliases` 并进 `display_name`（`名（常叫：…）`）；发过"忘了我"的玩家整段不迁；没有 UUID 的行按占位规则记 `name:<名字>` |
+| `game_chat` | `activity_chat` | 只存过公屏，一律 `private=0`；direction `player`→`in`、`streamer`→`out`（发送者留空），`other`（认不出是谁、无原话）跳过；发送者按 `player_id` 连 `game_players` 拿名字与 UUID，UUID 为空按占位规则记 |
+| `game_player_interactions` | `activity_milestones` | `kind="interaction"`；summary 用人话陈述（如"和 Steve 打过招呼（3 次）"），`fact` 里的原文引用拼进 summary |
+| `commitments` | `commitments` | `target_player_id` 换算成玩家 UUID，对不上人的记空串；`closed`/`void` 的 `closed_at_ms` 用 `updated_at_ms` 兜底（Amaidesu 没有单独的结案时刻列） |
+| `game_work_docs.pinned_rules` | `rules` | Amaidesu 没有独立的规矩表，跨场次持久化的钉住规矩存在 `game_work_docs.pinned_rules`（按 game + save_id）；`save_id` 就是本库的存档编号原样对上；每条规矩的时刻用该行的 `updated_at_ms` |
+
+字段映射的权威依据是 Amaidesu 仓库的 `src/modules/storage/schema.py`。
