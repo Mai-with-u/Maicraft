@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
+import json
 import signal
 import sys
+from collections.abc import Callable
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -33,7 +36,7 @@ from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
 from maicraft.maigo_client import MaigoClient
 from maicraft.mod_client import ModClient, ModUnavailable
 from maicraft.storage import LocalStore, open_local_store
-from maicraft.supervisor import Supervisor
+from maicraft.supervisor import LifecycleState, Supervisor
 from maicraft.utils.logger import configure_from_config, get_logger
 
 logger = get_logger("Main")
@@ -214,10 +217,41 @@ def run_resident(config: MaicraftConfig) -> int:
         lock.release()
 
 
-def _run_resident_locked(config: MaicraftConfig) -> int:
-    """持有单实例锁后的常驻运行主体。"""
+def write_shutdown_log(logs_dir: Path, *, reason: str, state: str, duration_ms: int, wall_now: dt.datetime) -> None:
+    """收尾路径写停机日志：``logs/shutdown/<YYYYMMDD>.log`` 一天一个文件，追加一行 JSON。
+
+    写失败（目录建不出、磁盘满等）只记告警，不影响退出。
+    """
+    record = {
+        "timestamp_ms": int(wall_now.timestamp() * 1000),
+        "reason": reason,
+        "state": state,
+        "duration_ms": duration_ms,
+    }
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        path = logs_dir / f"{wall_now.strftime('%Y%m%d')}.log"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        logger.warning(f"停机日志写入失败：{exc}")
+
+
+def _run_resident_locked(config: MaicraftConfig, *, wall_now: Callable[[], dt.datetime] | None = None) -> int:
+    """持有单实例锁后的常驻运行主体。``wall_now`` 回带时区的现在时刻（停机日志用），测试里注入。"""
+    now = wall_now if wall_now is not None else (lambda: dt.datetime.now().astimezone())
+    supervisor: Supervisor | None = None
+    shutdown_reason = "其他"
+    shutdown_started_ms = int(now().timestamp() * 1000)
+
+    def mark_stop(reason: str) -> None:
+        """记下收尾触发原因与触发时刻（收尾耗时从触发时刻起算）。"""
+        nonlocal shutdown_reason, shutdown_started_ms
+        shutdown_reason = reason
+        shutdown_started_ms = int(now().timestamp() * 1000)
 
     async def run_and_close() -> None:
+        nonlocal supervisor
         mod = ModClient(config.mod.url, bearer_token=config.mod.bearer_token)
         control = ControlClient(control_base_url(config.mod.url), bearer_token=config.mod.bearer_token)
         store = open_local_store(Path("data") / "maicraft.db")
@@ -227,7 +261,7 @@ def _run_resident_locked(config: MaicraftConfig) -> int:
         agent = build_agent(config, mod, store, maigo)
         supervisor = Supervisor(config, control=control, agent=agent, store=store, maigo=maigo)
         runner = asyncio.create_task(supervisor.run())
-        _install_stop_handler(runner)
+        _install_stop_handler(runner, lambda: mark_stop("SIGTERM"))
         try:
             try:
                 await runner
@@ -246,17 +280,29 @@ def _run_resident_locked(config: MaicraftConfig) -> int:
             if maigo is not None:
                 await maigo.close()
 
+    exit_code = 0
     try:
         asyncio.run(run_and_close())
     except KeyboardInterrupt:
-        return INTERRUPT_EXIT_CODE
-    return 0
+        mark_stop("SIGINT")
+        exit_code = INTERRUPT_EXIT_CODE
+    finally:
+        # 退出路径统一写停机日志；supervisor 还没组装出来时按待命态记
+        write_shutdown_log(
+            Path("logs") / "shutdown",
+            reason=shutdown_reason,
+            state=supervisor.state.value if supervisor is not None else LifecycleState.STANDBY.value,
+            duration_ms=int(now().timestamp() * 1000) - shutdown_started_ms,
+            wall_now=now(),
+        )
+    return exit_code
 
 
-def _install_stop_handler(runner: asyncio.Task[None]) -> None:
+def _install_stop_handler(runner: asyncio.Task[None], on_stop: Callable[[], None]) -> None:
     """退出信号（systemd 的 SIGTERM）转成取消主循环任务；Windows 没有事件循环信号机制时退回 signal.signal。"""
 
     def request_stop() -> None:
+        on_stop()
         runner.cancel()
 
     loop = asyncio.get_running_loop()

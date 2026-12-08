@@ -229,6 +229,7 @@ def test_open_failure_returns_none(tmp_path: Path) -> None:
 
 # ----- 迁移前备份 -----
 
+
 def make_v2_db(path: Path) -> None:
     """造一个停在版本 2、带一行旧结构数据的库：activity_usage 只有 v3 之前的旧列。"""
     conn = sqlite3.connect(path)
