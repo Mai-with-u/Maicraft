@@ -50,6 +50,7 @@ from .notes import Notes
 from .presence import PresenceTracker, online_player_names_of, online_players_of, player_name_of, player_uuid_of
 from .recall import LocalRecallSource, RecallSearch, RecallSource
 from .skills import SkillCatalog
+from .tool_breaker import ToolBreaker
 from .wake_queue import WakeQueue
 from .wake_rules import body_event as body_event_rule
 from .wake_rules import decision as decision_rule
@@ -147,6 +148,8 @@ class Agent:
         self._maigo = maigo
         self._clock: Callable[[], float] = clock if clock is not None else self._loop_time_s
         self._sleep = sleep
+        # mod 工具熔断：反复失败的工具快速拒绝，冷却后半开恢复；重连成功时清零
+        self._breaker = ToolBreaker(clock_ms=lambda: int(self._clock() * 1000))
 
         self._store = ContextStore()
         self._skills = SkillCatalog(mod)
@@ -380,6 +383,8 @@ class Agent:
                 self._connected = True
                 self._ever_connected = True
                 self._need_opening = True
+                # mod 重启后工具大概率恢复：重连成功就清掉全部熔断状态
+                self._breaker.reset()
                 logger.info("已连上 MaiCraftMod")
                 return
             delay = CONNECT_RETRY_DELAYS_S[min(self._connect_failures, len(CONNECT_RETRY_DELAYS_S) - 1)]
@@ -812,17 +817,33 @@ class Agent:
             # 本地工具在这里拦截执行，不会落进下面的 mod 转发分支
             content: Any = await self._local_tools.call(name, arguments)
         elif name in TOOLS_FOR_MODEL:
-            content = await self._call_mod_tool(name, arguments, call_id)
+            refusal = self._breaker.guard(name)
+            if refusal is not None:
+                # 熔断中的工具直接快速拒绝，不再发往 mod
+                logger.warning(f"工具 {name} 熔断中：这次调用直接拒绝，未发往 mod")
+                content = refusal
+            else:
+                content = await self._call_mod_tool(name, arguments, call_id)
         else:
             content = f"没有名为 {name} 的工具。可用工具见工具清单。"
         return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+    async def _breaker_call(self, name: str, arguments: dict[str, Any]) -> ModReply:
+        """经熔断记账的一次 mod 工具调用：回复与抛出的连接异常都按失败口径记账。"""
+        try:
+            reply = await self._call(name, arguments)
+        except ModUnavailable:
+            self._breaker.record(name, None)
+            raise
+        self._breaker.record(name, reply)
+        return reply
 
     async def _call_mod_tool(self, name: str, arguments: dict[str, Any], call_id: str) -> Any:
         """调 mod 的一个工具，返回给模型的内容。"""
         if name == EXECUTE:
             return await self._execute_ability(arguments, call_id)
         try:
-            reply = await self._call(name, arguments)
+            reply = await self._breaker_call(name, arguments)
         except ModUnavailable:
             return self._disconnect_notice()
         if reply.error_code == NO_REPLY:
@@ -839,7 +860,7 @@ class Agent:
             if len(chunks) > 1:
                 return await self._send_chat_chunks(chunks, call_id)
         try:
-            reply = await self._call(EXECUTE, arguments)
+            reply = await self._breaker_call(EXECUTE, arguments)
         except ModUnavailable:
             return self._disconnect_notice()
         if reply.error_code == NO_REPLY:
@@ -885,7 +906,7 @@ class Agent:
         for index, chunk in enumerate(chunks, start=1):
             arguments: dict[str, Any] = {"goal": {"ability": "maicraft:chat", "parameters": {"message": chunk}}}
             try:
-                reply = await self._call(EXECUTE, arguments)
+                reply = await self._breaker_call(EXECUTE, arguments)
             except ModUnavailable:
                 pieces.append(f"第 {index} 句没有送达，后面的 {len(chunks) - index} 句也没有发：现在连不上游戏。")
                 break
