@@ -1,0 +1,31 @@
+# Maicraft agent 的 systemd 服务示例（单独部署与联动部署都用这一份）。
+#
+# 用法：把本文件复制为 /etc/systemd/system/maicraft-agent.service，改掉下面标注
+# "按实际部署改" 的路径与用户，然后：
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now maicraft-agent
+#
+# 日志：journalctl -u maicraft-agent -f
+# 程序自己的日志文件在 WorkingDirectory 下的 logs/（配置见 config.toml 的 [logging]）。
+
+[Unit]
+Description=Maicraft agent（MaiCraftMod 服务端模式的常驻 agent）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 按实际部署改：部署目录（拉取代码、uv sync、config.toml 所在的目录）
+WorkingDirectory=/opt/maicraft
+# 按实际部署改：运行服务的用户
+User=maicraft
+Group=maicraft
+# 真实入口是 uv run maicraft（pyproject.toml 里的 console script maicraft = maicraft.main:main）
+ExecStart=/usr/bin/uv run maicraft
+Restart=on-failure
+RestartSec=10
+# 停机时给程序时间向 mod 交代下线（SIGTERM，程序收到后会请求角色下线再退出）
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

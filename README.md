@@ -53,6 +53,10 @@ uv run maicraft --config 其他路径.toml  # 指定配置文件，默认用运�
 - `data/notes/`：模型写给自己的笔记和待办，按 Minecraft 存档分开，一个存档一个 JSON 文件。
 - `usage/`：模型用量记录，一个模型一个 JSON 文件，含 token 数和按内置价格表估算的费用。
 
+## 无人值守部署（服务端模式）
+
+把 agent 部署到 Minecraft 服务端所在的 Linux 服务器上，让角色按作息表自动上线陪玩家玩：mod 侧开服务端角色（`serverBot`），agent 侧用 systemd 常驻。完整步骤（含 mod 与 agent 两侧的配置清单、联动部署 MaiGO、常见问题）见 [docs/deploy.md](docs/deploy.md)。
+
 ## 它怎么工作
 
 程序通过 mod 内嵌的 MCP 端点连到游戏，用长轮询读两条事件流：角色事件流和游戏公屏事件流。以下情况会叫醒模型跑一轮对话：

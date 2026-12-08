@@ -1,0 +1,33 @@
+# MaiGO 的 systemd 服务示例（只在联动部署时需要；单独部署 maicraft 不装 MaiGO）。
+# MaiGO 仓库：https://github.com/Mai-with-u/MaiGO（uv 管理，入口 maigo = maigo.main:main）。
+#
+# 用法：把本文件复制为 /etc/systemd/system/maigo.service，改掉下面标注
+# "按实际部署改" 的路径与用户，然后：
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now maigo
+#
+# 联动部署时 MaiGO 与 maicraft agent 同机，maicraft 的 [maigo].url 指向本机的 8768 端口，
+# 两边的令牌必须同值：这里 Environment 的 MAIGO_AUTH_TOKEN 与 maicraft config.toml 的
+# [maigo].token 填同一个字符串（详见 docs/deploy.md 的 MaiGO 一节）。
+
+[Unit]
+Description=MaiGO（共享记忆服务，联动部署时与 Maicraft agent 同机）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 按实际部署改：MaiGO 仓库的部署目录
+WorkingDirectory=/opt/maigo
+# 按实际部署改：运行服务的用户
+User=maigo
+Group=maigo
+ExecStart=/usr/bin/uv run maigo
+# 按实际部署改：MaiGO 的鉴权令牌（与 maicraft config.toml 的 [maigo].token 同值）
+# 更稳妥的做法是用 EnvironmentFile 指向一个 root 才能读的文件，避免令牌进 unit 文件
+Environment=MAIGO_AUTH_TOKEN=改成一段随机字符串
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
