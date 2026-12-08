@@ -27,6 +27,8 @@ from maicraft.agent.notes import Notes
 from maicraft.agent.skills import SkillCatalog
 from maicraft.config import ConfigValidationError, MaicraftConfig, load_config
 from maicraft.control_client import ControlClient, control_base_url
+from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
+from maicraft.maigo_client import MaigoClient
 from maicraft.mod_client import ModClient, ModUnavailable
 from maicraft.openai_client.llm_request import LLMClient
 from maicraft.openai_client.modelconfig import ModelConfig
@@ -64,16 +66,26 @@ def build_call(mod: ModClient) -> McpCall:
     return call
 
 
-def build_memory(config: MaicraftConfig, store: LocalStore | None) -> MemoryService:
-    """按配置给记忆服务：本地库打开时用本地实现，打不开时退化成无记忆。MaiGO 接入还没实现。"""
-    if config.maigo.enabled:
-        logger.warning("MaiGO 对接尚未实现，这次按未启用运行")
+def build_memory(config: MaicraftConfig, store: LocalStore | None, maigo: MaigoAdapter | None) -> MemoryService:
+    """按配置给记忆服务：本地实现打底；联动部署时叠一节 MaiGO 背景，库打不开退化成无记忆。"""
     if store is None:
-        return DisabledMemoryService()
-    return LocalMemoryService(store, max_chars=config.agent.memory_context_max_chars)
+        base: MemoryService = DisabledMemoryService()
+    else:
+        base = LocalMemoryService(store, max_chars=config.agent.memory_context_max_chars)
+    if maigo is None:
+        return base
+    return MaigoMemoryService(base, maigo.context_source())
 
 
-def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None) -> Agent:
+def build_maigo(config: MaicraftConfig) -> MaigoAdapter | None:
+    """按配置给 MaiGO 联动适配层；未启用时返回 None，零行为。"""
+    if not config.maigo.enabled:
+        return None
+    client = MaigoClient(config.maigo.url, bearer_token=config.maigo.token)
+    return MaigoAdapter(config.maigo, client=client, pending_path=Path("data") / "maigo_pending.jsonl")
+
+
+def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None, maigo: MaigoAdapter | None) -> Agent:
     """按配置组装常驻主循环；与 mod 的连接由调用方持有，退出时负责关掉。"""
     llm = LLMClient(
         ModelConfig(
@@ -86,14 +98,17 @@ def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None
         )
     )
     notes = Notes(Path("data") / "notes")
+    recall_sources = [maigo.recall_source()] if maigo is not None else []
     return Agent(
         config,
         llm=llm,
         call=build_call(mod),
         mod=mod,
-        memory=build_memory(config, store),
+        memory=build_memory(config, store, maigo),
         notes=notes,
         store=store,
+        maigo=maigo,
+        extra_recall_sources=recall_sources,
     )
 
 
@@ -192,8 +207,11 @@ def run_resident(config: MaicraftConfig) -> int:
         mod = ModClient(config.mod.url, bearer_token=config.mod.bearer_token)
         control = ControlClient(control_base_url(config.mod.url), bearer_token=config.mod.bearer_token)
         store = open_local_store(Path("data") / "maicraft.db")
-        agent = build_agent(config, mod, store)
-        supervisor = Supervisor(config, control=control, agent=agent, store=store)
+        maigo = build_maigo(config)
+        if maigo is not None:
+            await maigo.start()
+        agent = build_agent(config, mod, store, maigo)
+        supervisor = Supervisor(config, control=control, agent=agent, store=store, maigo=maigo)
         runner = asyncio.create_task(supervisor.run())
         _install_stop_handler(runner)
         try:
@@ -211,6 +229,8 @@ def run_resident(config: MaicraftConfig) -> int:
         finally:
             await mod.close()
             await control.close()
+            if maigo is not None:
+                await maigo.close()
 
     try:
         asyncio.run(run_and_close())

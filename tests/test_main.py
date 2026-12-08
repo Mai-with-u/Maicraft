@@ -12,7 +12,8 @@ import pytest
 import maicraft.main as main_module
 from maicraft.agent.memory_service import DisabledMemoryService
 from maicraft.config import MaicraftConfig
-from maicraft.main import build_agent, build_call, build_memory, check_mod, main
+from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
+from maicraft.main import build_agent, build_call, build_maigo, build_memory, check_mod, main
 from maicraft.mod_client import ModClient, ModUnavailable
 from tests.fakes import SKILL_TEXT, SKILL_URI, FakeModClient, ok_envelope
 
@@ -115,22 +116,42 @@ def test_build_memory_returns_local_service_with_store() -> None:
     from maicraft.agent.memory_service import LocalMemoryService
     from maicraft.storage import open_local_store
 
-    config = MaicraftConfig.model_validate({"maigo": {"enabled": True}})
+    config = MaicraftConfig.model_validate({"maigo": {"enabled": False}})
     with tempfile.TemporaryDirectory() as tmp:
         store = open_local_store(Path(tmp) / "maicraft.db")
         assert store is not None
-        memory = build_memory(config, store)
+        memory = build_memory(config, store, None)
         store.close()
     assert isinstance(memory, LocalMemoryService)
 
 
 def test_build_memory_returns_disabled_service_when_store_unavailable() -> None:
-    config = MaicraftConfig.model_validate({"maigo": {"enabled": True}})
+    config = MaicraftConfig.model_validate({"maigo": {"enabled": False}})
 
-    memory = build_memory(config, None)
+    memory = build_memory(config, None, None)
 
-    # 本地库打不开时退化成无记忆；MaiGO 接入尚未实现，开着配置也只按未启用
+    # 本地库打不开时退化成无记忆；MaiGO 背景叠不上去也不影响这一路
     assert isinstance(memory, DisabledMemoryService)
+
+
+def test_build_maigo_disabled_returns_none_and_enabled_returns_adapter() -> None:
+    # 未启用联动：完全不实例化，零行为
+    disabled = MaicraftConfig.model_validate({"maigo": {"enabled": False}})
+    assert build_maigo(disabled) is None
+
+    enabled = MaicraftConfig.model_validate({"maigo": {"enabled": True}})
+    maigo = build_maigo(enabled)
+    assert isinstance(maigo, MaigoAdapter)
+    asyncio.run(maigo.close())
+
+
+def test_build_memory_wraps_maigo_overlay_when_enabled() -> None:
+    enabled = MaicraftConfig.model_validate({"maigo": {"enabled": True}})
+    maigo = build_maigo(enabled)
+    assert maigo is not None
+    memory = build_memory(enabled, None, maigo)
+    assert isinstance(memory, MaigoMemoryService)
+    asyncio.run(maigo.close())
 
 
 def test_build_agent_assembles_a_resident_agent() -> None:
@@ -139,7 +160,7 @@ def test_build_agent_assembles_a_resident_agent() -> None:
 
     # Agent 默认时钟取事件循环时刻，构造要在事件循环里做（与 main 的常驻路径一致）
     async def build() -> object:
-        return build_agent(config, mod, None)
+        return build_agent(config, mod, None, None)
 
     agent = asyncio.run(build())
 
