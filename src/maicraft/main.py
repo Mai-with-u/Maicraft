@@ -27,6 +27,7 @@ from maicraft.agent.notes import Notes
 from maicraft.agent.skills import SkillCatalog
 from maicraft.config import ConfigValidationError, MaicraftConfig, load_config
 from maicraft.control_client import ControlClient, control_base_url
+from maicraft.instance_lock import InstanceAlreadyRunningError, SingleInstanceLock
 from maicraft.llm import LLMClient
 from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
 from maicraft.maigo_client import MaigoClient
@@ -41,6 +42,11 @@ logger = get_logger("Main")
 INTERRUPT_EXIT_CODE = 130
 # 收到退出信号后等优雅下线的时限：超过就再取消一次，强制退出。
 GRACEFUL_EXIT_TIMEOUT_S = 20.0
+# 单实例锁：已有实例时最多等这么久（覆盖服务管理器重启时旧实例还没退完的交接窗口），
+# 每秒轮询一次；仍拿不到就退出码 0 退出（Restart=on-failure 不会因此无限重启）。
+INSTANCE_LOCK_PATH = Path("data") / "maicraft.lock"
+INSTANCE_LOCK_WAIT_TIMEOUT_S = 30.0
+INSTANCE_LOCK_POLL_INTERVAL_S = 1.0
 
 
 def build_call(mod: ModClient) -> McpCall:
@@ -191,7 +197,25 @@ def run_check(config: MaicraftConfig) -> int:
 
 
 def run_resident(config: MaicraftConfig) -> int:
-    """常驻运行：生命周期主循环管上线与下线；Ctrl+C 与 SIGTERM 先优雅下线再退出。"""
+    """常驻运行：生命周期主循环管上线与下线；Ctrl+C 与 SIGTERM 先优雅下线再退出。
+
+    组装之前先拿单实例锁：已有实例时最多等 ``INSTANCE_LOCK_WAIT_TIMEOUT_S`` 秒，
+    仍拿不到就按退出码 0 退出。退出路径统一释放锁。
+    """
+    lock = SingleInstanceLock(INSTANCE_LOCK_PATH)
+    try:
+        lock.acquire(wait_timeout_s=INSTANCE_LOCK_WAIT_TIMEOUT_S, poll_interval_s=INSTANCE_LOCK_POLL_INTERVAL_S)
+    except InstanceAlreadyRunningError as exc:
+        logger.warning(f"已有实例在运行，本进程不启动：{exc}")
+        return 0
+    try:
+        return _run_resident_locked(config)
+    finally:
+        lock.release()
+
+
+def _run_resident_locked(config: MaicraftConfig) -> int:
+    """持有单实例锁后的常驻运行主体。"""
 
     async def run_and_close() -> None:
         mod = ModClient(config.mod.url, bearer_token=config.mod.bearer_token)
