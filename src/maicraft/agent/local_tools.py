@@ -1,4 +1,4 @@
-"""程序自己加给模型的三个本地工具：笔记、读技能、取回收起的结果。
+"""程序自己加给模型的四个本地工具：笔记、读技能、取回收起的结果、查记忆。
 
 它们不走 mod，直接读程序自己的状态；工具定义用 OpenAI 的 function 格式，
 和 mod 的四个工具放在一起交给模型。调用结果一律返回给模型看的文字，不抛异常。
@@ -11,11 +11,12 @@ from typing import Any
 from .context import ContextStore
 from .goal_registry import json_text
 from .notes import Notes
+from .recall import RecallSearch, recall_tool_definition
 from .skills import SkillCatalog
 
 __all__ = ["LOCAL_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
 
-LOCAL_TOOL_NAMES = ("notes", "read_skill", "recall")
+LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall")
 
 
 def local_tool_definitions() -> list[dict[str, Any]]:
@@ -72,7 +73,7 @@ def local_tool_definitions() -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
-                "name": "recall",
+                "name": "retrieve",
                 "description": '按编号取回被收起的工具结果原文，编号形如 "r3"，写在收起时的占位说明里。',
                 "parameters": {
                     "type": "object",
@@ -81,24 +82,28 @@ def local_tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        recall_tool_definition(),
     ]
 
 
 class LocalTools:
-    """执行三个本地工具调用，返回给模型看的文字。"""
+    """执行四个本地工具调用，返回给模型看的文字。"""
 
-    def __init__(self, notes: Notes, skills: SkillCatalog, store: ContextStore) -> None:
+    def __init__(self, notes: Notes, skills: SkillCatalog, store: ContextStore, recall: RecallSearch) -> None:
         self._notes = notes
         self._skills = skills
         self._store = store
+        self._recall = recall
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
         if name == "notes":
             return self._notes_tool(arguments)
         if name == "read_skill":
             return await self._skills.read(str(arguments.get("name") or ""))
+        if name == "retrieve":
+            return self._retrieve_tool(str(arguments.get("handle") or ""))
         if name == "recall":
-            return self._recall_tool(str(arguments.get("handle") or ""))
+            return self._recall.run(arguments)
         return f"没有名为 {name} 的本地工具。"
 
     def _notes_tool(self, arguments: dict[str, Any]) -> str:
@@ -110,7 +115,7 @@ class LocalTools:
             self._notes.set_todos(todos)
         return json_text(self._notes.document())
 
-    def _recall_tool(self, handle: str) -> str:
+    def _retrieve_tool(self, handle: str) -> str:
         kept = self._store.get(handle)
         if kept is None:
             return f"没有编号为 {handle} 的收起结果。编号写在收起时的占位说明里，当前这一轮里收起了 {len(self._store)} 条。"

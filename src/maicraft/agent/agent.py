@@ -45,6 +45,7 @@ from .mod_protocol import (
 )
 from .notes import Notes
 from .presence import PresenceTracker, online_player_names_of, online_players_of, player_name_of, player_uuid_of
+from .recall import LocalRecallSource, RecallSearch
 from .skills import SkillCatalog
 from .wake_queue import WakeQueue
 from .wake_rules import body_event as body_event_rule
@@ -140,7 +141,9 @@ class Agent:
 
         self._store = ContextStore()
         self._skills = SkillCatalog(mod)
-        self._local_tools = LocalTools(notes, self._skills, self._store)
+        # 查记忆工具：目前只接本地 SQLite 一路结果来源；本地库打不开时查询降级成一句说明
+        recall = RecallSearch([LocalRecallSource(store)], now_ms=self._now_ms)
+        self._local_tools = LocalTools(notes, self._skills, self._store, recall)
         self._wake_queue = WakeQueue()
         self._registry = GoalRegistry()
         self._world = WorldIdentity()
@@ -786,6 +789,7 @@ class Agent:
         if not isinstance(arguments, dict):
             arguments = {}
         if name in LOCAL_TOOL_NAMES:
+            # 本地工具在这里拦截执行，不会落进下面的 mod 转发分支
             content: Any = await self._local_tools.call(name, arguments)
         elif name in TOOLS_FOR_MODEL:
             content = await self._call_mod_tool(name, arguments, call_id)

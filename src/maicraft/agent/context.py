@@ -1,6 +1,6 @@
 """一轮对话里工具结果的收起与取回：结果太长或太旧时换成占位，原文按编号留着。
 
-编号是 ``"r1"``、``"r2"``……，模型在提示词里看到占位后可以用 ``recall`` 取回原文。
+编号是 ``"r1"``、``"r2"``……，模型在提示词里看到占位后可以用 ``retrieve`` 取回原文。
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ def shorten_tool_result(
     kept = store.get(handle)
     assert kept is not None
     head = text[:max_result_chars]
-    return f'{head}\n……（全文 {len(kept.text)} 字已收起，用 recall("{handle}") 取回）'
+    return f'{head}\n……（全文 {len(kept.text)} 字已收起，用 retrieve("{handle}") 取回）'
 
 
 def trim_tool_messages(
@@ -111,7 +111,7 @@ def trim_tool_messages(
         handle = store.handle_for(call_id) if call_id else None
         kept = store.get(handle) if handle else None
         if handle and kept:
-            content = f'[较早的结果已收起：{kept.tool_name}，要原文用 recall("{handle}") 取回]'
+            content = f'[较早的结果已收起：{kept.tool_name}，要原文用 retrieve("{handle}") 取回]'
         else:
             content = "[较早的结果已收起]"
         result.append(dict(msg, content=content))

@@ -56,7 +56,7 @@ def test_shorten_stores_long_result() -> None:
         call_id="c1",
     )
     assert result.startswith("字" * 10)
-    assert '……（全文 30 字已收起，用 recall("r1") 取回）' in result
+    assert '……（全文 30 字已收起，用 retrieve("r1") 取回）' in result
     assert len(store) == 1
     assert store.handle_for("c1") == "r1"
 
@@ -82,9 +82,9 @@ def test_trim_keeps_recent_and_replaces_older() -> None:
     assert [m["content"] for m in trimmed] == [
         "去挖矿",
         None,
-        '[较早的结果已收起：observe，要原文用 recall("r1") 取回]',
+        '[较早的结果已收起：observe，要原文用 retrieve("r1") 取回]',
         None,
-        '[较早的结果已收起：execute，要原文用 recall("r2") 取回]',
+        '[较早的结果已收起：execute，要原文用 retrieve("r2") 取回]',
         "最近的结果",
         "挖好了",
     ]

@@ -35,12 +35,13 @@ src/maicraft/
 │   ├── goal_watch.py        # 后台目标跟踪：盯本 agent 下达的目标何时需要处理
 │   ├── goal_registry.py     # 目标登记表：下达给 mod 的目标在内存里的记录与通知文案
 │   ├── context.py           # 一轮对话里工具结果的收起与取回：太长或太旧时换成占位，原文按编号留着
-│   ├── local_tools.py       # 程序自己加给模型的三个本地工具：notes、read_skill、recall
+│   ├── local_tools.py       # 程序自己加给模型的四个本地工具：notes、read_skill、retrieve、recall
 │   ├── notes.py             # 模型写给自己的笔记和待办：每个 Minecraft 存档一份 JSON 文件
 │   ├── skills.py            # mod 发布的技能：从 MCP 资源清单认出 skill:// 资源，按名字读正文
 │   ├── memory_service.py    # 共享记忆服务（MaiGO）的接口与空实现；接入还没实现
 │   ├── world_identity.py    # 从 mod 报的 world 认出当前 Minecraft 存档，判定"换了存档"
 │   ├── mod_facts.py         # 解析目标结果里的连锁挖矿统计与取材留坑回填事实
+│   ├── recall.py            # 查记忆工具 recall：按关键词、玩家、时间窗搜本地库的活动记录与记忆，可注入结果来源
 │   └── prompts/system.md    # 给模型看的系统提示词
 ├── openai_client/
 │   ├── llm_request.py       # 调用 OpenAI 兼容接口：单次请求、重试、图片处理

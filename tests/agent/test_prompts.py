@@ -1,11 +1,11 @@
-"""系统提示词的静态检查：能读出来、工具名只用七个、不带来源里宿主场景的内容。"""
+"""系统提示词的静态检查：能读出来、工具名都在、不带来源里宿主场景的内容。"""
 
 from __future__ import annotations
 
 import importlib.resources
 
-# 给模型的全部工具：mod 的四个 + 本地的三个
-TOOLS_FOR_MODEL = ("observe", "lookup", "execute", "goal", "notes", "read_skill", "recall")
+# 给模型的全部工具：mod 的四个 + 本地的四个
+TOOLS_FOR_MODEL = ("observe", "lookup", "execute", "goal", "notes", "read_skill", "retrieve", "recall")
 
 # 来源提示词里的宿主特有工具，一律不出现
 EXCLUDED_HOST_TOOLS = (
@@ -46,7 +46,7 @@ def test_system_prompt_readable() -> None:
         assert section in text
 
 
-def test_tool_names_exactly_the_seven() -> None:
+def test_tool_names_all_present() -> None:
     text = _system_prompt()
     for name in TOOLS_FOR_MODEL:
         assert name in text
