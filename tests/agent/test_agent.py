@@ -12,6 +12,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from loguru import logger as loguru_logger
+
 from maicraft.agent.agent import Agent
 from maicraft.agent.mod_protocol import LOOKUP, no_reply, reply_of
 from maicraft.agent.notes import Notes
@@ -879,4 +881,65 @@ async def test_world_switch_rebuild_failing_midway_does_not_kill_agent(tmp_path:
         assert "砍木头" not in opening
         assert not harness.agent._need_opening
     finally:
+        await harness.stop()
+
+
+async def test_stable_prefix_across_turns_emits_no_rewrite_warning(tmp_path: Path) -> None:
+    """相邻两轮的稳定前缀（system + 开局资料）不变：前缀守卫不告警。"""
+    warnings: list[str] = []
+    handler_id = loguru_logger.add(lambda m: warnings.append(str(m)), level="WARNING")
+    harness = Harness(tmp_path)
+    harness.llm.steps.append(llm_tool_call("observe", {"what": "self"}, "call-obs"))
+    harness.llm.steps.append(llm_text())
+    harness.llm.steps.append(llm_text())
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        # 第二轮由公屏点名叫醒：稳定前缀应与第一轮逐字节相同
+        harness.clock.advance(5)
+        chat_message(harness.mod, "Steve", "Mai 过来一下")
+        await until(lambda: harness.llm.call_count >= 2)
+        first_opening = harness.llm.calls[0][1]["content"]
+        second_opening = harness.llm.calls[1][1]["content"]
+        assert first_opening == second_opening
+        assert not [w for w in warnings if "稳定前缀" in w]
+    finally:
+        loguru_logger.remove(handler_id)
+        await harness.stop()
+
+
+async def test_rebuild_opening_material_is_byte_stable_on_same_save(tmp_path: Path) -> None:
+    """重连重建开局资料：mod 状态没变时逐字节相同，前缀守卫不告警。
+
+    顺带验证开局资料里没有混入时刻等每次变化的内容——假 mod 的回复固定，
+    若资料里掺了随时钟变化的东西，这里两轮就不再逐字节相同。
+    """
+    warnings: list[str] = []
+    handler_id = loguru_logger.add(lambda m: warnings.append(str(m)), level="WARNING")
+    mod = FakeMod(clock=ManualClock())
+    down = {"flag": False}
+
+    async def call(name: str, arguments: dict[str, Any]) -> Any:
+        if down["flag"]:
+            raise ModUnavailable("连接断了")
+        return reply_of(await mod.invoke(name, arguments))
+
+    harness = Harness(tmp_path, mod=mod, call=call)
+    harness.llm.steps.append(llm_text())
+    harness.llm.steps.append(llm_text())
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        first_opening = harness.llm.calls[0][1]["content"]
+        # 断线再重连：主循环重连时重建开局资料，假 mod 状态未变
+        harness.clock.advance(5)
+        down["flag"] = True
+        await pump(30)
+        down["flag"] = False
+        await until(lambda: harness.llm.call_count >= 2)
+        second_opening = harness.llm.calls[1][1]["content"]
+        assert second_opening == first_opening
+        assert not [w for w in warnings if "稳定前缀" in w]
+    finally:
+        loguru_logger.remove(handler_id)
         await harness.stop()

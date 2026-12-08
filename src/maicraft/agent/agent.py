@@ -17,6 +17,7 @@ from typing import Any, Protocol
 
 from maicraft.config import MaicraftConfig
 from maicraft.llm import LLMClient
+from maicraft.llm.prefix_guard import PrefixGuard
 from maicraft.maigo_adapter import MaigoEventReporter
 from maicraft.storage import LocalStore
 from maicraft.utils.logger import get_logger
@@ -185,6 +186,9 @@ class Agent:
         self._stopping = False
 
         self._tools: list[dict[str, Any]] = local_tool_definitions()
+        # 稳定前缀自检：每轮消息 = system + 开局资料 + 本轮资料，前两段逐轮复用同一字符串，
+        # 服务端前缀缓存靠它命中；被意外改写时守卫记告警
+        self._prefix_guard = PrefixGuard("Agent")
         self._connected = False
         self._ever_connected = False
         self._need_opening = True
@@ -742,6 +746,7 @@ class Agent:
 
     async def _call_model(self, messages: list[dict[str, Any]]) -> dict[str, Any] | None:
         """调一次模型，带瞬时失败的重试；返回 None 表示这一轮就此结束。"""
+        self._observe_stable_prefix(messages)
         retries = 0
         while True:
             response = await self._llm.chat_messages(messages, self._tools)
@@ -765,6 +770,17 @@ class Agent:
             else:
                 logger.warning(f"模型调用失败（{error_kind}），不自动重试：{response.get('error')}")
             return None
+
+    def _observe_stable_prefix(self, messages: list[dict[str, Any]]) -> None:
+        """模型请求前比对稳定前缀（system + 开局资料）与上一次的指纹。
+
+        每轮消息尾部是本轮资料与工具往返，天然只追加；开局资料在一次连接里是
+        同一个字符串，重连或换存档重建时前缀真的变了，告警如实反映缓存失效。
+        """
+        stable = messages[:1]
+        if self._opening_material and len(messages) > 1 and messages[1].get("content") == self._opening_material:
+            stable = messages[:2]
+        self._prefix_guard.observe(stable)
 
     def _schedule_replay(self) -> None:
         """这一轮的叫醒内容留到重叫醒时刻放回队列；间隔逐次加倍，上限 10 分钟。"""
