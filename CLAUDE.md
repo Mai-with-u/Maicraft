@@ -74,6 +74,7 @@ dev 是开发主线，平时不动版本号；发布时的步骤与版本号规�
 
 ## 设计文档
 
-- [记忆与数据存储设计](docs/memory-and-storage-design.md)：提案，尚未实现，等待讨论。
+- [记忆与数据存储设计](docs/memory-and-storage-design.md)：本地存储与 MaiGO 定位的正式设计，与实现一致。
+- [MaiGO 联动契约](docs/maigo-integration.md)：场次、事件映射、待发队列语义的正式契约。
 
 请用中文与我交流，并尽可能使用中文注释。
