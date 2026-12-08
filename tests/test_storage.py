@@ -37,10 +37,11 @@ def test_open_creates_all_tables_and_indexes(tmp_path: Path) -> None:
         "idx_commitments_status",
         "idx_rules_save",
         "idx_world_facts_save",
+        "import_sources",
     ):
         assert expected in names
     versions = [row["version"] for row in store.query("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1]
+    assert versions == [1, 2]
     store.close()
 
 

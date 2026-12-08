@@ -127,8 +127,25 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
     conn.executescript(_V1_SCHEMA)
 
 
+# 版本 2 的建表语句：外来数据的一次性迁移（如 Amaidesu 历史记忆）用来源表名加源行号
+# 记下哪些源行已经进来过，重复运行同一迁移时不重复导入。
+_V2_SCHEMA = """
+CREATE TABLE import_sources (
+    source TEXT NOT NULL,
+    source_row_id TEXT NOT NULL,
+    imported_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (source, source_row_id)
+);
+"""
+
+
+def _migrate_v2(conn: sqlite3.Connection) -> None:
+    """版本 2：建外来迁移的来源追踪表。"""
+    conn.executescript(_V2_SCHEMA)
+
+
 # 迁移注册表：下标 0 是版本 1；升级只允许从最后一版走到最后一版+1
-_MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migrate_v1]
+_MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migrate_v1, _migrate_v2]
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +182,10 @@ class LocalStore:
     def query(self, sql: str, params: Sequence[object] = ()) -> list[sqlite3.Row]:
         """执行一条只读查询，返回行列表；核对表内容与表结构用。"""
         return self._conn.execute(sql, params).fetchall()
+
+    def raw_connection(self) -> sqlite3.Connection:
+        """底层连接：迁移工具这类成批写入的场景直接用 SQL 操作时取用。"""
+        return self._conn
 
     # ----- 活动记录：会话 -----
 
