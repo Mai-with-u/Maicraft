@@ -32,8 +32,9 @@ logger = get_logger("Supervisor")
 
 # 控制请求失败后的退避间隔（秒）：mod 可能在重启，逐档放慢，最慢一分钟一次。
 CONTROL_RETRY_DELAYS_S = (2.0, 5.0, 15.0, 30.0, 60.0)
-# 停 agent 主循环的时限：先请求停下，超过就强制取消。
+# 停 agent 主循环的时限：先请求停下，超过就强制取消；响应外部下线指令时给更短宽限以便同步回执
 AGENT_STOP_TIMEOUT_S = 10.0
+EXTERNAL_SLEEP_STOP_TIMEOUT_S = 2.0
 
 WAKE_REASON_FIRST = "到达作息时段，角色上线"
 WAKE_REASON_HANDOVER = "真人退服，角色重新上线"
@@ -321,7 +322,7 @@ class Supervisor:
                 reason = self._external_sleep_reason or SESSION_END_EXTERNAL_SLEEP
                 done_event, self._external_sleep_done = self._external_sleep_done, None
                 logger.info(f"执行外部下线指令：{reason}")
-                await self._stop_agent()
+                await self._stop_agent(timeout_s=EXTERNAL_SLEEP_STOP_TIMEOUT_S)
                 self._record_session_end(f"{SESSION_END_EXTERNAL_SLEEP}：{reason}")
                 await self._end_maigo_session()
                 self._online = False
@@ -606,14 +607,14 @@ class Supervisor:
         await self._agent.begin_online_session()
         self._agent_task = asyncio.create_task(self._agent.run())
 
-    async def _stop_agent(self) -> None:
+    async def _stop_agent(self, *, timeout_s: float = AGENT_STOP_TIMEOUT_S) -> None:
         """停掉 agent 主循环：先请求停下，时限内没停就强制取消。"""
         task, self._agent_task = self._agent_task, None
         if task is None:
             return
         self._agent.stop()
         try:
-            await asyncio.wait_for(asyncio.shield(task), AGENT_STOP_TIMEOUT_S)
+            await asyncio.wait_for(asyncio.shield(task), timeout_s)
         except asyncio.TimeoutError:
             logger.warning("agent 主循环没有在时限内停下，强制取消")
             task.cancel()
