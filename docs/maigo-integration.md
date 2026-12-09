@@ -17,6 +17,7 @@
      "external_session_id": "每次上线生成的一个 UUID",
      "kind": "rehearsal",
      "visibility": "group",
+     "title": "Minecraft 服务端游玩",
      "platform": "minecraft",
      "save_id": "当前存档编号，签出时还没握上手则为 null，靠心跳补"
    }
@@ -47,7 +48,7 @@
 
 | 游戏里发生的事 | 事件 kind | 要点 |
 |---|---|---|
-| 公屏聊天（别人说） | `speech` | `actor_role = "peer"`，带原文 `verbatim`（≤4000 字）与一句话 `summary` |
+| 公屏聊天（别人说） | `speech` | `actor_role = "peer"`，带原文 `verbatim`（≤4000 字）与一句话 `summary`；拿得到玩家 UUID 时 `actors` 带 `{"platform": "minecraft", "external_id": UUID, "display_name": 名字}` |
 | 公屏聊天（角色自己说） | `speech` | `actor_role = "self"`，同样带原文与摘要 |
 | 私聊 | `speech` | 同上，但 `visibility = "private"`，不进 group 可见范围 |
 | 玩家进服 / 退服 | `interaction` | `summary` 写"某玩家进入了/离开了服务器"；拿得到 UUID 时 `actors` 带 `{"platform": "minecraft", "external_id": UUID, "display_name": 名字}`，拿不到就不带 |

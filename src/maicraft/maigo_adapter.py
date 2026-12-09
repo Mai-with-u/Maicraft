@@ -50,6 +50,8 @@ _DAY_MS = 24 * 60 * 60 * 1000
 
 # actor 引用里本 agent 所在的平台（契约写死）
 _PLATFORM = "minecraft"
+# 服务端角色上线签出给 MaiGO 的默认场次标题，避免 MaiGO 缺省回退到原始 UUID 编号
+_SESSION_TITLE = "Minecraft 服务端游玩"
 
 
 class MaigoSessionHooks(Protocol):
@@ -108,6 +110,7 @@ def speech_event(
     visibility: str,
     direction: str,
     sender_name: str,
+    sender_id: str = "",
     text: str,
     private: bool,
     occurred_at_ms: int,
@@ -115,10 +118,15 @@ def speech_event(
     """一条游戏聊天对应的 MaiGO 经历事件（kind=speech）。
 
     别人说是 ``peer``、角色自己说是 ``self``；带原文 ``verbatim`` 与一句话 ``summary``。
+    收到其他玩家说话且拿得到玩家 UUID 时，把玩家放进 ``actors`` 供 MaiGO 关联跨端身份；
     私聊给 ``visibility="private"``，不进 group 可见范围。
     """
     channel = "私聊" if private else "公屏"
     who = "角色" if direction == "out" else (sender_name or "玩家")
+    actors: list[dict[str, str]] = []
+    clean_sender_id = sender_id.strip()
+    if direction == "in" and clean_sender_id:
+        actors.append({"platform": _PLATFORM, "external_id": clean_sender_id, "display_name": sender_name})
     return {
         "idempotency_key": idempotency_key("speech", f"speech|{direction}|{sender_name}|{text}|{occurred_at_ms}"),
         "branch_id": branch_id,
@@ -126,6 +134,7 @@ def speech_event(
         "kind": "speech",
         "actor_role": "self" if direction == "out" else "peer",
         "visibility": "private" if private else visibility,
+        "actors": actors,
         "summary": event_summary(f"{who}在{channel}说：{text}"),
         "verbatim": text[:_TEXT_MAX_CHARS],
     }
@@ -247,6 +256,7 @@ class MaigoAdapter:
             "external_session_id": str(self._session_id_gen()),
             "kind": "rehearsal",
             "visibility": self._config.visibility,
+            "title": _SESSION_TITLE,
             "platform": _PLATFORM,
             "save_id": self._save_id or None,
         }
@@ -313,6 +323,7 @@ class MaigoAdapter:
                 visibility=self._config.visibility,
                 direction=direction,
                 sender_name=sender_name,
+                sender_id=sender_id,
                 text=text,
                 private=private,
                 occurred_at_ms=at_ms,

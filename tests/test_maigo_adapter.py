@@ -84,6 +84,7 @@ async def test_speech_event_from_peer_has_verbatim_and_group_visibility(tmp_path
     assert body["visibility"] == "group"
     assert body["verbatim"] == "帮我挖点钻石吧"
     assert body["summary"] == "Steve在公屏说：帮我挖点钻石吧"
+    assert body["actors"] == [{"platform": "minecraft", "external_id": "uuid-steve", "display_name": "Steve"}]
     assert body["occurred_at_ms"] == 1_000_000_000_000
     assert body["idempotency_key"].startswith("speech:")
 
@@ -98,8 +99,10 @@ async def test_self_speech_and_private_visibility(tmp_path: Path) -> None:
     bodies = request_bodies(http, "POST", "/api/v1/events")
     assert bodies[0]["actor_role"] == "self"
     assert bodies[0]["visibility"] == "group"
+    assert bodies[0]["actors"] == []
     assert bodies[0]["summary"] == "角色在公屏说：我来了"
     assert bodies[1]["visibility"] == "private"
+    assert bodies[1]["actors"] == []
     assert bodies[1]["summary"] == "Steve在私聊说：悄悄话"
 
 
@@ -146,6 +149,7 @@ async def test_checkout_body_matches_contract(tmp_path: Path) -> None:
         "external_session_id": "sess-1",
         "kind": "rehearsal",
         "visibility": "group",
+        "title": "Minecraft 服务端游玩",
         "platform": "minecraft",
         "save_id": None,
     }
