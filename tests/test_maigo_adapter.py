@@ -480,3 +480,86 @@ def test_pending_event_items_carry_idempotency_key_and_payload(tmp_path: Path) -
     assert items[0].kind == ITEM_EVENT
     assert items[0].idempotency_key == items[0].payload["idempotency_key"]
     assert items[0].payload["verbatim"] == "你好"
+
+
+# ----- 跨端控制指令通道（SSE 推送、补拉去重与回执） -----
+
+
+async def test_poll_pending_commands_deduplicates_and_acks(tmp_path: Path) -> None:
+    adapter, _wall, http = make_adapter(tmp_path)
+    http.reply(
+        "GET",
+        "/api/v1/branches/maicraft/commands/pending",
+        200,
+        json.dumps(
+            {
+                "branch_id": "maicraft",
+                "commands": [
+                    {
+                        "command_id": "cmd-1",
+                        "target_branch": "maicraft",
+                        "source_branch": "maibot",
+                        "action": "wake",
+                        "reason": "群里喊 111 上号玩 MC",
+                        "requester": "群友",
+                        "payload": {"source": "qq"},
+                    },
+                    {
+                        "command_id": "cmd-other",
+                        "target_branch": "amaidesu",
+                        "source_branch": "maibot",
+                        "action": "wake",
+                    },
+                ],
+            }
+        ),
+    )
+    http.reply("POST", "/api/v1/branches/maicraft/commands/cmd-1/ack", 200, json.dumps({"ok": True}))
+
+    added_first = await adapter.poll_pending_commands_once()
+    added_second = await adapter.poll_pending_commands_once()
+    assert added_first == 1
+    assert added_second == 0  # 同 command_id 去重，不重复入队
+
+    cmd = await adapter.next_command()
+    assert cmd.command_id == "cmd-1"
+    assert cmd.action == "wake"
+    assert cmd.reason == "群里喊 111 上号玩 MC"
+    assert cmd.requester == "群友"
+
+    await adapter.ack_command("cmd-1", status="completed", outcome="woken", message="已上线")
+    ack_bodies = request_bodies(http, "POST", "/api/v1/branches/maicraft/commands/cmd-1/ack")
+    assert ack_bodies == [{"status": "completed", "outcome": "woken", "message": "已上线"}]
+
+
+async def test_sse_branch_command_enqueues_without_polling(tmp_path: Path) -> None:
+    http = FakeMaigoHttp()
+    http.reply(
+        "GET", "/api/v1/branches/maicraft/commands/pending", 200, json.dumps({"branch_id": "maicraft", "commands": []})
+    )
+
+    async def fake_sse(_url: str, _headers: dict[str, str]):
+        yield ("connected", {"ok": True})
+        yield (
+            "branch_command",
+            {
+                "command_id": "cmd-sse-1",
+                "target_branch": "maicraft",
+                "source_branch": "maibot",
+                "action": "wake",
+                "reason": "SSE 推送上号",
+                "requester": "测试玩家",
+            },
+        )
+
+    config = MaigoConfig(enabled=True, url="http://127.0.0.1:8768", branch_id="maicraft", visibility="group")
+    client = MaigoClient("http://127.0.0.1:8768", sender=http, sse_opener=fake_sse)
+    adapter = MaigoAdapter(config, client=client, pending_path=tmp_path / "maigo_pending.jsonl")
+    adapter.start_command_listener()
+    try:
+        cmd = await adapter.next_command()
+        assert cmd.command_id == "cmd-sse-1"
+        assert cmd.reason == "SSE 推送上号"
+        assert cmd.requester == "测试玩家"
+    finally:
+        await adapter.close()

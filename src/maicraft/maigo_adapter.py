@@ -23,7 +23,9 @@ import asyncio
 import datetime as dt
 import hashlib
 import uuid as uuid_module
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from maicraft.agent.memory_service import MemoryContext, MemoryService
@@ -37,6 +39,13 @@ logger = get_logger("Maigo")
 
 # 待发队列的重放间隔（秒）：后台任务每这么久把队列发一遍
 RETRY_INTERVAL_S = 5.0
+# SSE 断线时的退避重连序列（秒）
+COMMAND_SSE_RETRY_DELAYS_S = (2.0, 5.0, 15.0, 30.0)
+# 跨端指令补拉兜底间隔：SSE 断开时 10 秒补拉一次，SSE 在线时 60 秒低频核对一次
+COMMAND_POLL_DISCONNECTED_S = 10.0
+COMMAND_POLL_CONNECTED_S = 60.0
+# 跨端指令去重窗口容量
+_SEEN_COMMANDS_MAX = 256
 # verbatim 与 summary 的字符上限（MaiGO 契约里两者都是 4000）
 _TEXT_MAX_CHARS = 4000
 # 概述里一句话摘要的最大长度
@@ -63,6 +72,35 @@ class MaigoSessionHooks(Protocol):
 
     async def session_end(self) -> None:
         """上线会话结束：签入这一场次。失败按待发队列的规则保留重试。"""
+        ...
+
+
+@dataclass(frozen=True)
+class BranchCommandMessage:
+    """从 MaiGO 收到的跨端控制指令（如 QQ 侧自主决定上号后派发的 wake）。"""
+
+    command_id: str
+    target_branch: str
+    source_branch: str
+    action: str
+    reason: str = ""
+    requester: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+
+
+class MaigoCommandChannel(Protocol):
+    """Supervisor 接的跨端指令通道：监听 MaiGO 推来的唤醒/休眠指令并回执结果。"""
+
+    def start_command_listener(self) -> None:
+        """启动跨端指令监听（SSE 推送与断线补拉兜底）。"""
+        ...
+
+    async def next_command(self) -> BranchCommandMessage:
+        """等待下一条去重后的待处理指令。"""
+        ...
+
+    async def ack_command(self, command_id: str, *, status: str, outcome: str, message: str) -> None:
+        """把执行结果回执给 MaiGO；网络失败只记日志不抛异常。"""
         ...
 
 
@@ -216,6 +254,11 @@ class MaigoAdapter:
         self._blocked = False
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._worker_task: asyncio.Task[None] | None = None
+        self._command_sse_task: asyncio.Task[None] | None = None
+        self._command_poll_task: asyncio.Task[None] | None = None
+        self._command_queue: asyncio.Queue[BranchCommandMessage] = asyncio.Queue()
+        self._seen_command_ids: deque[str] = deque(maxlen=_SEEN_COMMANDS_MAX)
+        self._sse_connected = False
         # 场次概述用的程序内统计（不调模型）
         self._chat_in_count = 0
         self._chat_out_count = 0
@@ -228,11 +271,14 @@ class MaigoAdapter:
 
     async def close(self) -> None:
         """停掉后台任务并关掉 HTTP 客户端。"""
-        for task in (self._worker_task, self._heartbeat_task):
+        for task in (self._worker_task, self._heartbeat_task, self._command_sse_task, self._command_poll_task):
             if task is not None:
                 await _cancel_task(task)
         self._worker_task = None
         self._heartbeat_task = None
+        self._command_sse_task = None
+        self._command_poll_task = None
+        self._sse_connected = False
         await self._client.close()
 
     def context_source(self) -> MaigoContextSource:
@@ -246,6 +292,123 @@ class MaigoAdapter:
     def wall_now_ms(self) -> int:
         """墙钟毫秒时刻（注入，测试里用假时钟）。"""
         return self._wall_now_ms()
+
+    # ----- 跨端控制指令通道（Supervisor 接缝） -----
+
+    def start_command_listener(self) -> None:
+        """启动 SSE 推送监听与断线补拉兜底任务；重复调用幂等。"""
+        if self._command_sse_task is None:
+            self._command_sse_task = asyncio.create_task(self._command_sse_loop())
+        if self._command_poll_task is None:
+            self._command_poll_task = asyncio.create_task(self._command_poll_loop())
+
+    async def next_command(self) -> BranchCommandMessage:
+        """等待下一条去重后的待处理跨端控制指令。"""
+        return await self._command_queue.get()
+
+    async def ack_command(self, command_id: str, *, status: str, outcome: str, message: str) -> None:
+        """向 MaiGO 回执跨端控制指令执行结果；网络失败只记日志，不影响主循环。"""
+        body = {"status": status, "outcome": outcome, "message": message}
+        try:
+            http_status, _reply = await self._client.ack_command(self._config.branch_id, command_id, body)
+        except MaigoUnavailable as exc:
+            logger.warning(f"MaiGO 指令回执失败（{command_id}）：{exc}")
+            return
+        if http_status != 200:
+            logger.warning(f"MaiGO 指令回执被拒（{command_id}，HTTP {http_status}）")
+
+    async def poll_pending_commands_once(self) -> int:
+        """主动补拉一次发往本分支的待执行指令并去重入队，返回本次新入队条数。"""
+        if self._blocked:
+            return 0
+        try:
+            status, reply = await self._client.pending_commands(self._config.branch_id)
+        except MaigoUnavailable as exc:
+            logger.debug(f"补拉 MaiGO 待执行指令失败（稍后重试）：{exc}")
+            return 0
+        if status in (401, 403):
+            logger.warning(f"拉取 MaiGO 待执行指令被拒（HTTP {status}），令牌有问题")
+            self._blocked = True
+            return 0
+        if status != 200 or not isinstance(reply, dict):
+            return 0
+        commands = reply.get("commands")
+        if not isinstance(commands, list):
+            return 0
+        added = 0
+        for item in commands:
+            if isinstance(item, dict) and self._enqueue_command_dict(item):
+                added += 1
+        return added
+
+    def _enqueue_command_dict(self, raw: dict[str, Any]) -> bool:
+        """校验并去重一条指令快照，属于本分支且未见过时推入内部队列。"""
+        command_id = str(raw.get("command_id") or "").strip()
+        target_branch = str(raw.get("target_branch") or "").strip().lower()
+        action = str(raw.get("action") or "").strip().lower()
+        if not command_id or not action or target_branch != self._config.branch_id.strip().lower():
+            return False
+        if command_id in self._seen_command_ids:
+            return False
+        self._seen_command_ids.append(command_id)
+        payload = raw.get("payload")
+        msg = BranchCommandMessage(
+            command_id=command_id,
+            target_branch=target_branch,
+            source_branch=str(raw.get("source_branch") or "").strip(),
+            action=action,
+            reason=str(raw.get("reason") or "").strip(),
+            requester=str(raw.get("requester") or "").strip(),
+            payload=dict(payload) if isinstance(payload, dict) else {},
+        )
+        self._command_queue.put_nowait(msg)
+        return True
+
+    async def _command_sse_loop(self) -> None:
+        """持续订阅 MaiGO SSE 通知流，秒级接收发往本分支的控制指令；断线后按退避重连。"""
+        retry_index = 0
+        while True:
+            if self._blocked:
+                await self._sleep(COMMAND_POLL_CONNECTED_S)
+                continue
+            try:
+                async for event_name, data in self._client.iter_notifications():
+                    if not self._sse_connected:
+                        self._sse_connected = True
+                        retry_index = 0
+                        logger.info(f"已接入 MaiGO 跨端指令通知流（分支 {self._config.branch_id}）")
+                        # 刚连上时补拉一次，承接断线或建连窗口期内刚发出的指令
+                        await self.poll_pending_commands_once()
+                    if event_name == "branch_command":
+                        self._enqueue_command_dict(data)
+            except asyncio.CancelledError:
+                self._sse_connected = False
+                raise
+            except MaigoUnavailable as exc:
+                self._sse_connected = False
+                delay = COMMAND_SSE_RETRY_DELAYS_S[min(retry_index, len(COMMAND_SSE_RETRY_DELAYS_S) - 1)]
+                retry_index += 1
+                logger.info(f"MaiGO 通知流断开，{delay:.0f} 秒后重连：{exc}")
+                await self._sleep(delay)
+                continue
+            except Exception as exc:  # noqa: BLE001 - 通知流意外异常不杀后台任务
+                self._sse_connected = False
+                delay = COMMAND_SSE_RETRY_DELAYS_S[min(retry_index, len(COMMAND_SSE_RETRY_DELAYS_S) - 1)]
+                retry_index += 1
+                logger.warning(f"MaiGO 通知流异常，{delay:.0f} 秒后重连：{type(exc).__name__}: {exc}")
+                await self._sleep(delay)
+                continue
+            self._sse_connected = False
+            delay = COMMAND_SSE_RETRY_DELAYS_S[min(retry_index, len(COMMAND_SSE_RETRY_DELAYS_S) - 1)]
+            retry_index += 1
+            await self._sleep(delay)
+
+    async def _command_poll_loop(self) -> None:
+        """补拉兜底循环：SSE 断线时每 10 秒补拉，SSE 正常时每 60 秒低频核对。"""
+        while True:
+            interval = COMMAND_POLL_CONNECTED_S if self._sse_connected else COMMAND_POLL_DISCONNECTED_S
+            await self._sleep(interval)
+            await self.poll_pending_commands_once()
 
     # ----- 场次（Supervisor 接缝） -----
 

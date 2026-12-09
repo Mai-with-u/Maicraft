@@ -12,6 +12,7 @@ JSON 都抛 :class:`MaigoUnavailable`（稍后重试即可）；MaiGO 用 HTTP �
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator, Callable
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
@@ -23,6 +24,8 @@ from maicraft.utils.logger import get_logger
 logger = get_logger("MaigoClient")
 
 DEFAULT_TIMEOUT_S = 10.0
+# MaiGO 通知流每 15 秒发一次 keepalive，读超时设 45 秒可在连接半开时及时重连
+SSE_READ_TIMEOUT_S = 45.0
 
 
 class MaigoUnavailable(Exception):
@@ -46,10 +49,12 @@ class MaigoClient:
         *,
         bearer_token: str = "",
         sender: MaigoHttpSender | None = None,
+        sse_opener: Callable[[str, dict[str, str]], AsyncIterator[tuple[str, dict[str, Any]]]] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.bearer_token = bearer_token
         self._sender: MaigoHttpSender = sender or Httpx2Sender(timeout_s=DEFAULT_TIMEOUT_S)
+        self._sse_opener = sse_opener
 
     async def checkout(self, body: dict[str, Any]) -> tuple[int, Any]:
         """场次签出（POST /api/v1/sessions/checkout），回（状态码, 响应体）。"""
@@ -74,6 +79,43 @@ class MaigoClient:
     async def recall_view(self, params: dict[str, str]) -> tuple[int, Any]:
         """查召回视图（GET /api/v1/views/recall），参数经查询串下发。"""
         return await self._request("GET", "/api/v1/views/recall", None, params)
+
+    async def pending_commands(self, branch_id: str) -> tuple[int, Any]:
+        """补拉发往本分支的待执行跨端控制指令（GET /api/v1/branches/{branch_id}/commands/pending）。"""
+        return await self._request("GET", f"/api/v1/branches/{branch_id}/commands/pending", None)
+
+    async def ack_command(self, branch_id: str, command_id: str, body: dict[str, Any]) -> tuple[int, Any]:
+        """回执一条跨端控制指令的执行结果（POST /api/v1/branches/{branch_id}/commands/{command_id}/ack）。"""
+        return await self._request("POST", f"/api/v1/branches/{branch_id}/commands/{command_id}/ack", body)
+
+    async def iter_notifications(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """订阅 MaiGO 实时通知 SSE 流，按条产出 ``(event_name, json_dict)``。
+
+        仅产出正文是 JSON 对象的事件；网络错误、非 200 响应或流异常中断时统一抛
+        :class:`MaigoUnavailable`，交由上层按退避重连。
+        """
+        url = f"{self.base_url}/api/v1/stream/notifications"
+        headers = self._headers()
+        if self._sse_opener is not None:
+            async for item in self._sse_opener(url, headers):
+                yield item
+            return
+        timeout = httpx2.Timeout(
+            connect=DEFAULT_TIMEOUT_S, read=SSE_READ_TIMEOUT_S, write=DEFAULT_TIMEOUT_S, pool=DEFAULT_TIMEOUT_S
+        )
+        try:
+            async with httpx2.AsyncClient(timeout=timeout) as client:
+                async with client.sse(url, headers=headers) as source:
+                    if source.response.status_code != 200:
+                        raise MaigoUnavailable(f"MaiGO 通知流 {url} 返回异常状态码：HTTP {source.response.status_code}")
+                    async for sse in source:
+                        parsed = _try_parse_json(sse.data)
+                        if isinstance(parsed, dict):
+                            yield (sse.event or "message", parsed)
+        except MaigoUnavailable:
+            raise
+        except (httpx2.HTTPError, OSError) as exc:
+            raise MaigoUnavailable(f"MaiGO 通知流 {url} 连接中断：{type(exc).__name__}: {exc}") from exc
 
     async def close(self) -> None:
         close = getattr(self._sender, "close", None)
