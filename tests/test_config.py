@@ -198,6 +198,7 @@ def test_defaults_from_template(template_dir):
     assert config.maigo.url == "http://127.0.0.1:8768"
     assert config.maigo.branch_id == "maicraft"
     assert config.maigo.visibility == "group"
+    assert config.server_bot.wake_mode == "schedule"
     assert config.server_bot.poll_interval_seconds == 60
     assert config.server_bot.presence_debounce == 2
     assert config.server_bot.max_wake_offset_minutes == 5
@@ -487,6 +488,7 @@ def test_upgrade_from_040_template_fills_new_keys(template_dir):
     assert data["mod"]["bearer_token"] == ""
     assert data["maigo"]["visibility"] == "group"
     assert data["server_bot"] == {
+        "wake_mode": "schedule",
         "poll_interval_seconds": 60,
         "presence_debounce": 2,
         "max_wake_offset_minutes": 5,
@@ -520,6 +522,7 @@ branch_id = "my-branch"
     assert config.mod.url == "http://127.0.0.1:9999/mcp"
     assert config.mod.bearer_token == ""
     assert config.maigo.visibility == "group"
+    assert config.server_bot.wake_mode == "schedule"
     assert config.server_bot.poll_interval_seconds == 60
     assert config.server_bot.presence_debounce == 2
     assert config.server_bot.max_wake_offset_minutes == 5
@@ -534,6 +537,7 @@ def test_new_keys_fail_validation_on_bad_values():
     assert base.server_bot.poll_interval_seconds == 60
 
     for field, bad_value in (
+        ("wake_mode", "always_on"),
         ("poll_interval_seconds", 0),
         ("presence_debounce", -1),
         ("max_wake_offset_minutes", 0),

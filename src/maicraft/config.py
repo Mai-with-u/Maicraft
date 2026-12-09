@@ -246,10 +246,14 @@ class MaigoConfig(BaseModel):
 
 
 class ServerBotConfig(BaseModel):
-    """非直播时段服务端模式的参数配置模型（本版本只做配置，行为尚未接入）"""
+    """非直播时段服务端模式的参数配置模型"""
 
     model_config = ConfigDict(extra="forbid")
 
+    wake_mode: Literal["schedule", "on_demand", "hybrid"] = Field(
+        default="schedule",
+        description="唤醒模式：schedule = 按作息自动上线；on_demand = 待命等外部指令上线；hybrid = 两者都支持",
+    )
     poll_interval_seconds: int = Field(default=60, ge=1, description="服务端模式下轮询状态的间隔秒数")
     presence_debounce: int = Field(default=2, ge=1, description="在线状态抖动要连续几次才认定的次数")
     max_wake_offset_minutes: int = Field(default=5, ge=1, description="计划唤醒时刻最多允许多大的偏差分钟数")

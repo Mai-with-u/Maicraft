@@ -95,3 +95,28 @@ async def test_retrieve_returns_kept_text_or_explanation(tmp_path: Path) -> None
 async def test_unknown_tool_name_gets_explanation(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
     assert "没有名为 write_file 的本地工具" in await tools.call("write_file", {})
+
+
+async def test_leave_game_invokes_callback_with_reason_and_farewell(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+
+    async def on_leave(reason: str, farewell: str) -> str:
+        calls.append((reason, farewell))
+        return f"已下线：{reason}"
+
+    notes = Notes(tmp_path / "notes")
+    tools = LocalTools(
+        notes,
+        SkillCatalog(FakeModEndpoint(FakeMod())),
+        ContextStore(),
+        RecallSearch([LocalRecallSource(None)], now_ms=lambda: 1_000_000_000_000),
+        MemoryTools(None, get_save_id=lambda: "", now_ms=lambda: 1_000_000_000_000),
+        on_leave_game=on_leave,
+    )
+    reply = await tools.call("leave_game", {"reason": "挖够铁矿先歇会", "farewell": "我先下啦"})
+    assert reply == "已下线：挖够铁矿先歇会"
+    assert calls == [("挖够铁矿先歇会", "我先下啦")]
+
+    # 未接线回调时给出可读提示，不抛异常
+    disabled = _tools(tmp_path)
+    assert "不支持主动下线" in await disabled.call("leave_game", {"reason": "累了"})

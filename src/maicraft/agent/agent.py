@@ -156,7 +156,9 @@ class Agent:
         # 查记忆工具：本地 SQLite 一路加注入的额外来源；本地库打不开时查询降级成一句说明
         recall = RecallSearch([LocalRecallSource(store), *extra_recall_sources], now_ms=self._now_ms)
         memory_writer = MemoryTools(store, get_save_id=self._current_save_id, now_ms=self._now_ms)
-        self._local_tools = LocalTools(notes, self._skills, self._store, recall, memory_writer)
+        self._local_tools = LocalTools(
+            notes, self._skills, self._store, recall, memory_writer, on_leave_game=self._on_leave_game
+        )
         self._wake_queue = WakeQueue()
         self._registry = GoalRegistry()
         self._world = WorldIdentity()
@@ -189,6 +191,9 @@ class Agent:
         self._quiet = False
         self._session_active = False
         self._stopping = False
+        # 角色主动决定下线（调用 leave_game 或按需模式安静空转兜底）的标记与原因
+        self._leave_requested = False
+        self._leave_reason = ""
 
         self._tools: list[dict[str, Any]] = local_tool_definitions()
         # 稳定前缀自检：每轮消息 = system + 开局资料 + 本轮资料，前两段逐轮复用同一字符串，
@@ -301,6 +306,44 @@ class Agent:
         """现在是不是没人在的安静档位（Supervisor 据此报告三态）。"""
         return self._quiet
 
+    @property
+    def leave_requested(self) -> bool:
+        """角色是否在本轮会话中主动请求了下线（供 Supervisor 与意外退出区分开）。"""
+        return self._leave_requested
+
+    @property
+    def leave_reason(self) -> str:
+        """角色主动下线时给出的简短原因。"""
+        return self._leave_reason
+
+    def note_external_wake(self, reason: str, requester: str = "") -> None:
+        """记录来自外部端（如 QQ 群聊）的上线缘由，推入唤醒队列并立即叫醒模型。"""
+        clean_reason = reason.strip()
+        clean_requester = requester.strip()
+        who = f"（{clean_requester} 招呼的）" if clean_requester else ""
+        detail = f"：{clean_reason}" if clean_reason else ""
+        self._wake_queue.push_wake(
+            f"[系统] 刚才你在 QQ 决定上线玩 Minecraft{who}{detail}。"
+            "现在已经在游戏里了，可以按想法活动；玩累了或告一段落时可调用 leave_game 下线休息。"
+        )
+        self._notify()
+
+    async def _on_leave_game(self, reason: str, farewell: str) -> str:
+        """处理模型调用 leave_game：有道别语时先在公屏顺手发送，再标记主动下线并停下主循环。"""
+        if farewell and self._connected:
+            try:
+                await self._execute_ability(
+                    {"goal": {"ability": "maicraft:chat", "parameters": {"message": farewell}}},
+                    call_id="leave_game_farewell",
+                )
+            except Exception as exc:  # noqa: BLE001 - 道别发送失败不阻碍下线
+                logger.warning(f"下线前发送公屏道别失败，继续执行下线：{type(exc).__name__}: {exc}")
+        self._leave_requested = True
+        self._leave_reason = reason.strip() or "主动下线休息"
+        logger.info(f"角色决定主动下线：{self._leave_reason}")
+        self.stop()
+        return f"已收到下线请求（{self._leave_reason}），本轮结束后将自动断开服务器并进入待命休息。"
+
     async def begin_online_session(self) -> None:
         """刚被唤醒上线：读一次场景建立在线玩家名单，并按名单选定空闲档位。
 
@@ -308,6 +351,8 @@ class Agent:
         档位开始，名单等事件与定时复核再补。
         """
         self._session_active = True
+        self._leave_requested = False
+        self._leave_reason = ""
         self._presence.reset(())
         self._quiet = False
         self._empty_turns = 0
@@ -624,6 +669,19 @@ class Agent:
             self._empty_turns = 0
         else:
             self._empty_turns += 1
+        # 按需模式下服务器里没人、手上无在跑目标且连续多轮无动作时，自动结束上线回待命，避免长时间挂机空耗
+        if (
+            self._config.server_bot.wake_mode == "on_demand"
+            and self._session_active
+            and self._quiet
+            and not self._leave_requested
+            and not self._has_busy_goal()
+            and self._empty_turns >= self._max_empty_turns()
+        ):
+            self._leave_requested = True
+            self._leave_reason = "服务器里没人且连续多轮空闲，自动下线休息"
+            logger.info(f"按需模式安静空闲兜底触发下线（连续空轮 {self._empty_turns}）")
+            self.stop()
 
     def _turn_messages(
         self, material: str, wake_contents: list[str], chat_batch: list[ChatMessage]
@@ -752,6 +810,9 @@ class Agent:
             used_tools = True
             for tool_call in tool_calls:
                 messages.append(await self._execute_tool_call(tool_call))
+                if self._leave_requested:
+                    # 角色已在本步决定下线：立即结束本轮，不再发起额外模型请求
+                    return used_tools
         else:
             logger.info(f"一轮里达到了 {max_steps} 次模型调用上限，结束这一轮")
         return used_tools

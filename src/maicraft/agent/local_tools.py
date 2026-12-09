@@ -1,4 +1,4 @@
-"""程序自己加给模型的八个本地工具：笔记、读技能、取回收起的结果、查记忆、四个记忆写入。
+"""程序自己加给模型的本地工具：笔记、读技能、取回收起的结果、查记忆、主动下线与四个记忆写入。
 
 它们不走 mod，直接读程序自己的状态；工具定义用 OpenAI 的 function 格式，
 和 mod 的四个工具放在一起交给模型。调用结果一律返回给模型看的文字，不抛异常。
@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .context import ContextStore
@@ -17,7 +18,7 @@ from .skills import SkillCatalog
 
 __all__ = ["LOCAL_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
 
-LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", *MEMORY_TOOL_NAMES)
+LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", "leave_game", *MEMORY_TOOL_NAMES)
 
 
 def local_tool_definitions() -> list[dict[str, Any]]:
@@ -84,6 +85,30 @@ def local_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         recall_tool_definition(),
+        {
+            "type": "function",
+            "function": {
+                "name": "leave_game",
+                "description": (
+                    "主动结束本次 Minecraft 游玩并下线休息。玩累了、告一段落或暂时没有想做的事时调用；"
+                    "如果游戏里还有朋友在，可在参数里附一句简短道别或先用 chat 说完再调。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string",
+                            "description": "简短说明为什么现在下线（会写入本次游玩结束记录）",
+                        },
+                        "farewell": {
+                            "type": "string",
+                            "description": "可选：下线前在游戏公屏顺手说的一句道别话；已经说过或没人在时留空",
+                        },
+                    },
+                    "required": ["reason"],
+                },
+            },
+        },
         *memory_tool_definitions(),
     ]
 
@@ -98,12 +123,15 @@ class LocalTools:
         store: ContextStore,
         recall: RecallSearch,
         memory: MemoryTools,
+        *,
+        on_leave_game: Callable[[str, str], Awaitable[str]] | None = None,
     ) -> None:
         self._notes = notes
         self._skills = skills
         self._store = store
         self._recall = recall
         self._memory = memory
+        self._on_leave_game = on_leave_game
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
         if name in MEMORY_TOOL_NAMES:
@@ -116,7 +144,16 @@ class LocalTools:
             return self._retrieve_tool(str(arguments.get("handle") or ""))
         if name == "recall":
             return await self._recall.run(arguments)
+        if name == "leave_game":
+            return await self._leave_game_tool(arguments)
         return f"没有名为 {name} 的本地工具。"
+
+    async def _leave_game_tool(self, arguments: dict[str, Any]) -> str:
+        if self._on_leave_game is None:
+            return "当前运行模式不支持主动下线工具。"
+        reason = str(arguments.get("reason") or "").strip() or "主动下线休息"
+        farewell = str(arguments.get("farewell") or "").strip()
+        return await self._on_leave_game(reason, farewell)
 
     def _notes_tool(self, arguments: dict[str, Any]) -> str:
         notebook = arguments.get("notebook")

@@ -141,7 +141,9 @@ token = ""
 heartbeat_seconds = 60
 
 [server_bot]
-# 非直播时段服务端模式的参数（行为尚未接入）
+# 非直播时段服务端模式的参数
+# 唤醒模式：schedule（按作息自动上线）/ on_demand（待命，收到外部指令才上线）/ hybrid（两者都支持）
+wake_mode = "schedule"
 # 服务端模式下轮询状态的间隔秒数
 poll_interval_seconds = 60
 # 在线状态抖动要连续几次才认定的次数

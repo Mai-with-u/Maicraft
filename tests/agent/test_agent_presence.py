@@ -11,6 +11,7 @@ from typing import Any
 
 from maicraft.config import MaicraftConfig
 from tests.agent.test_agent import Harness, all_user_text, make_config, pump, until
+from tests.fakes import ScriptedLLM, llm_text, llm_tool_call
 
 
 def make_presence_config(**agent_overrides: Any) -> MaicraftConfig:
@@ -183,6 +184,79 @@ async def test_stop_ends_run(tmp_path) -> None:
         harness.agent.stop()
         await until(lambda: harness._task.done())
         assert harness._task.exception() is None
+    finally:
+        if not harness._task.done():
+            await harness.stop()
+
+
+# 主动下线（leave_game）、外部唤醒提示与按需安静兜底
+
+
+async def test_leave_game_tool_sends_farewell_and_stops_agent(tmp_path) -> None:
+    """模型调用 leave_game：顺手发一句公屏道别，标记主动下线并立刻结束本轮和主循环。"""
+    harness = Harness(
+        tmp_path,
+        config=make_presence_config(),
+        llm=ScriptedLLM(
+            [
+                llm_tool_call(
+                    "leave_game", {"reason": "玩累了先下线休息", "farewell": "大家拜拜，我先下啦"}, "c-leave"
+                ),
+                llm_text("不应再调用这步"),
+            ]
+        ),
+    )
+    set_scene_players(harness, ["Steve"])
+    await harness.agent.begin_online_session()
+    harness.start()
+    try:
+        await until(lambda: harness._task.done())
+        assert harness._task.exception() is None
+        assert harness.agent.leave_requested is True
+        assert harness.agent.leave_reason == "玩累了先下线休息"
+        # 调完 leave_game 立即收尾，不再多发一次模型请求
+        assert harness.llm.call_count == 1
+        chat_calls = [
+            args
+            for name, args in harness.mod.calls
+            if name == "execute" and args.get("goal", {}).get("ability") == "maicraft:chat"
+        ]
+        assert len(chat_calls) == 1
+        assert chat_calls[0]["goal"]["parameters"]["message"] == "大家拜拜，我先下啦"
+    finally:
+        if not harness._task.done():
+            await harness.stop()
+
+
+async def test_note_external_wake_injects_qq_context_into_first_turn(tmp_path) -> None:
+    """外部唤醒缘由通过 note_external_wake 注入后，首轮对话能直接看到为什么上号。"""
+    harness = Harness(tmp_path, config=make_presence_config())
+    harness.agent.note_external_wake("群里喊 111 上号一起盖房子", "群友")
+    await harness.agent.begin_online_session()
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        user_text = all_user_text(harness.llm)
+        assert "群里喊 111 上号一起盖房子" in user_text
+        assert "群友" in user_text
+    finally:
+        await harness.stop()
+
+
+async def test_on_demand_quiet_empty_turns_triggers_auto_leave(tmp_path) -> None:
+    """按需模式下服务器无人且连续空轮达到上限时，自动标记主动下线并退出主循环。"""
+    config = make_presence_config()
+    config.server_bot.wake_mode = "on_demand"
+    config.server_bot.quiet_max_empty_turns = 2
+    harness = Harness(tmp_path, config=config)
+    await harness.agent.begin_online_session()  # 场景无人：安静档
+    assert harness.agent.is_quiet
+    harness.start()
+    try:
+        await until(lambda: harness._task.done())
+        assert harness._task.exception() is None
+        assert harness.agent.leave_requested is True
+        assert "自动下线" in harness.agent.leave_reason
     finally:
         if not harness._task.done():
             await harness.stop()
