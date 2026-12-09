@@ -28,6 +28,9 @@ def test_local_tool_definitions_names_and_parameters() -> None:
     assert notes["notebook"]["type"] == ["string", "null"]
     assert notes["todos"]["type"] == ["array", "null"]
     assert "换存档后是另一份" in definitions[0]["function"]["description"]
+    leave_def = next(item for item in definitions if item["function"]["name"] == "leave_game")
+    assert "退出 Minecraft 服务器" in leave_def["function"]["description"]
+    assert "等待而不是下线" in leave_def["function"]["description"]
     for item in definitions:
         assert item["type"] == "function"
         assert item["function"]["parameters"]["type"] == "object"
