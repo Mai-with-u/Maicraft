@@ -162,7 +162,7 @@ class Supervisor:
         """把角色送进世界为止：出时段先睡到下一窗的唤醒时刻；唤醒被拒按原因分派。"""
         while True:
             status = await self._status_backoff()
-            guardrail = guardrail_of(status.get("data") or {}, tz_loader=self._tz_loader)
+            guardrail = guardrail_of(_status_body(status), tz_loader=self._tz_loader)
             now = self._wall_now()
             plan = wake_moment(now, guardrail, max_offset_seconds=self._max_offset_s, rng=self._rng)
             if plan.moment > now:
@@ -366,6 +366,17 @@ class Supervisor:
         return asyncio.get_running_loop().time()
 
 
-def _state_of(status: dict[str, Any]) -> str:
+def _status_body(status: dict[str, Any]) -> dict[str, Any]:
+    """取出 /control/status 回复里的状态主体。
+
+    MaiCraftMod 服务端控制接口把 state、guardrail 等字段平铺在顶层；
+    如果上游或测试假件把它们包在 data 对象下，也回退读取 data，避免形态失配导致误判离线。
+    """
+    if "state" in status or "guardrail" in status:
+        return status
     data = status.get("data")
-    return str(data.get("state") or "") if isinstance(data, dict) else ""
+    return data if isinstance(data, dict) else status
+
+
+def _state_of(status: dict[str, Any]) -> str:
+    return str(_status_body(status).get("state") or "")

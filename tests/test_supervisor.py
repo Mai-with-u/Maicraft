@@ -25,6 +25,7 @@ from tests.fakes import (
     ScriptedControlHttp,
     control_error,
     control_status_snapshot,
+    flat_control_status_snapshot,
 )
 
 # 固定偏移 +8 的时区与一个基准时刻：2026-12-08（周二）20:30，落在 20:00~22:00 的窗口里
@@ -359,3 +360,37 @@ async def test_cancel_while_standby_does_not_call_sleep():
     await until(lambda: harness.sleep_calls)  # 已进入待命的长睡
     await harness.stop()
     assert all(method != "POST" for method, *_rest in harness.http.requests)
+
+
+# 真实 MaiCraftMod 的扁平 /control/status 响应回归
+
+
+async def test_flat_status_takeover_and_out_of_window_sleep():
+    """真实 mod 把 state 与 guardrail 平铺在顶层，能正常接管会话并在出时段后回待命长睡。"""
+    harness = Harness()
+    harness.http.script(
+        "GET", "/control/status", 200, flat_control_status_snapshot("SERVER_BOT_ONLINE", IN_WINDOW_GUARDRAIL)
+    )
+    harness.http.script("GET", "/control/status", 200, flat_control_status_snapshot("OFFLINE", OUT_OF_WINDOW_GUARDRAIL))
+    harness.http.script("GET", "/control/status", 200, flat_control_status_snapshot("OFFLINE", OUT_OF_WINDOW_GUARDRAIL))
+    harness.start()
+    await until(lambda: harness.agent.begins == 1 and harness.agent.stops == 1)
+    await until(lambda: any(delay > 30000 for delay in harness.sleep_calls))
+    assert harness.supervisor.state is LifecycleState.STANDBY
+    assert harness.wake_requests() == []
+    await harness.stop()
+
+
+async def test_flat_status_client_handover_waits_offline_and_wakes_with_window_duration():
+    """真实扁平响应下被真人顶掉后，能认出 CLIENT_ONLINE -> OFFLINE 并按护栏余量重新唤醒。"""
+    harness = Harness()
+    for state in ("CLIENT_ONLINE", "CLIENT_ONLINE", "OFFLINE", "OFFLINE"):
+        harness.http.script("GET", "/control/status", 200, flat_control_status_snapshot(state, IN_WINDOW_GUARDRAIL))
+    harness.wake_replies((200, flat_control_status_snapshot("SERVER_BOT_ONLINE", IN_WINDOW_GUARDRAIL)))
+    harness.http.reply("POST", "/control/sleep", 200, json.dumps({"ok": True, "status": "slept"}))
+    harness.start()
+    await until(lambda: len(harness.wake_requests()) == 1)
+    assert 60.0 in harness.sleep_calls
+    # 窗口总余量 5400 秒减去 1 秒轮询与 60 秒退服缓冲，恰好剩 5339 秒
+    assert harness.wake_requests()[0] == {"reason": "真人退服，角色重新上线", "duration_seconds": 5339}
+    await harness.stop()

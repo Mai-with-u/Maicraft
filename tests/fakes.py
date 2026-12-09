@@ -906,3 +906,17 @@ def make_llm_config(overrides: dict[str, Any] | None = None, **kw_overrides: Any
     llm.update(overrides or {})
     llm.update(kw_overrides)
     return LLMSectionConfig.model_validate(llm)
+
+
+def flat_control_status_snapshot(state: str, guardrail: dict[str, Any] | None = None) -> str:
+    """造一份贴合真实 MaiCraftMod 的扁平 /control/status 响应体（state 与 guardrail 平铺在顶层）。"""
+    return json.dumps(
+        {
+            "ok": True,
+            "enabled": True,
+            "state": state,
+            "runtime_mode": "server_bot",
+            "current_tps": 20.0,
+            "guardrail": guardrail if guardrail is not None else {},
+        }
+    )
