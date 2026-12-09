@@ -14,12 +14,16 @@ from typing import Any
 
 from maicraft.config import MaicraftConfig
 from maicraft.control_client import ControlClient
+from maicraft.maigo_adapter import BranchCommandMessage
 from maicraft.supervisor import (
     LOGOUT_REASON,
     LifecycleState,
     Supervisor,
 )
 from tests.fakes import (
+    FakeMaigoCommandChannel,
+    FakeMaigoSessionHooks,
+    FakeOnDemandOnlineAgent,
     FakeOnlineAgent,
     ManualClock,
     ScriptedControlHttp,
@@ -393,4 +397,194 @@ async def test_flat_status_client_handover_waits_offline_and_wakes_with_window_d
     assert 60.0 in harness.sleep_calls
     # 窗口总余量 5400 秒减去 1 秒轮询与 60 秒退服缓冲，恰好剩 5339 秒
     assert harness.wake_requests()[0] == {"reason": "真人退服，角色重新上线", "duration_seconds": 5339}
+    await harness.stop()
+
+
+# 按需模式（on_demand）与角色主动下线
+
+
+class OnDemandHarness(Harness):
+    """按需模式专用测试脚手架：启用 wake_mode='on_demand'、跨端指令通道与可主动下线的假 agent。"""
+
+    def __init__(self, *, maigo: Any | None = None) -> None:
+        self.clock = ManualClock()
+        self.http = ScriptedControlHttp()
+        self.control = ControlClient("http://127.0.0.1:8766", sender=self.http)
+        self.agent = FakeOnDemandOnlineAgent()
+        self.commands = FakeMaigoCommandChannel()
+        self.wall = WallClock(self.clock, BASE_TIME)
+        self.sleep_calls: list[float] = []
+        self.rng_values: list[float] = []
+        config = MaicraftConfig()
+        config.server_bot.wake_mode = "on_demand"
+        config.server_bot.poll_interval_seconds = 1
+        config.server_bot.handover_wait_minutes = 1
+        config.server_bot.max_wake_offset_minutes = 5
+        self.supervisor = Supervisor(
+            config,
+            control=self.control,
+            agent=self.agent,
+            maigo=maigo,
+            commands=self.commands,
+            clock=self.clock,
+            sleep=self._sleep,
+            wall_now=self.wall,
+            rng=lambda: self.rng_values.pop(0) if self.rng_values else 0.0,
+            tz_loader=lambda _key: TZ,
+        )
+        self._task: asyncio.Task[None] | None = None
+
+    def wake_requests(self) -> list[dict[str, Any] | None]:
+        return [body for method, url, body, _headers in self.http.requests if method == "POST" and "/wake" in url]
+
+
+async def test_on_demand_stays_standby_until_wake_command_and_notifies_agent() -> None:
+    """按需模式启动后待命不自醒；收到 QQ 唤醒指令才调 /control/wake 并把缘由传给游戏内 agent。"""
+    harness = OnDemandHarness()
+    harness.statuses("OFFLINE", "OFFLINE", "SERVER_BOT_ONLINE")
+    harness.wake_replies((200, flat_control_status_snapshot("SERVER_BOT_ONLINE")))
+    harness.http.reply("POST", "/control/sleep", 200, json.dumps({"ok": True}))
+    harness.start()
+    await pump(50)
+    assert harness.commands.started is True
+    assert harness.supervisor.state is LifecycleState.STANDBY
+    assert harness.wake_requests() == []
+
+    harness.commands.push(
+        BranchCommandMessage(
+            command_id="cmd-wake-1",
+            target_branch="maicraft",
+            source_branch="maibot",
+            action="wake",
+            reason="群里喊 111 上号一起修刷铁机",
+            requester="群友A",
+        )
+    )
+    await until(lambda: len(harness.commands.acks) == 1)
+    await until(lambda: harness.agent.entered_run.is_set())
+    assert harness.commands.acks[0][:3] == ("cmd-wake-1", "completed", "woken")
+    assert harness.supervisor.state is LifecycleState.PRESENT
+    assert harness.agent.external_wakes == [("群里喊 111 上号一起修刷铁机", "群友A")]
+    assert len(harness.wake_requests()) == 1
+    assert "群里喊 111 上号一起修刷铁机" in str(harness.wake_requests()[0]["reason"])
+
+    # 在线期间再发一次 wake：直接回执 already_online 并转告游戏内 agent，不重复调 /control/wake
+    harness.commands.push(
+        BranchCommandMessage(
+            command_id="cmd-wake-2",
+            target_branch="maicraft",
+            source_branch="maibot",
+            action="wake",
+            reason="又有人喊上号",
+            requester="群友B",
+        )
+    )
+    await until(lambda: len(harness.commands.acks) == 2)
+    assert harness.commands.acks[1][:3] == ("cmd-wake-2", "completed", "already_online")
+    assert harness.agent.external_wakes[-1] == ("又有人喊上号", "群友B")
+    assert len(harness.wake_requests()) == 1
+    await harness.stop()
+
+
+async def test_on_demand_wake_rejected_reports_real_outcome() -> None:
+    """按需模式遇到真人在线、不在时段或连不上服务端时，如实把拒绝原因回执给 MaiGO。"""
+    harness = OnDemandHarness()
+    harness.http.script("GET", "/control/status", 200, flat_control_status_snapshot("OFFLINE"))
+    harness.http.script("GET", "/control/status", 200, flat_control_status_snapshot("CLIENT_ONLINE"))
+    harness.http.script("GET", "/control/status", 200, flat_control_status_snapshot("OFFLINE", OUT_OF_WINDOW_GUARDRAIL))
+    harness.start()
+    await pump(30)
+
+    harness.commands.push(
+        BranchCommandMessage(command_id="c-client", target_branch="maicraft", source_branch="maibot", action="wake")
+    )
+    await until(lambda: len(harness.commands.acks) == 1)
+    assert harness.commands.acks[0][:3] == ("c-client", "rejected", "client_online")
+
+    harness.commands.push(
+        BranchCommandMessage(command_id="c-window", target_branch="maicraft", source_branch="maibot", action="wake")
+    )
+    await until(lambda: len(harness.commands.acks) == 2)
+    assert harness.commands.acks[1][:3] == ("c-window", "rejected", "outside_allowed_window")
+
+    harness.http.send_error = OSError("连接被拒绝")
+    harness.commands.push(
+        BranchCommandMessage(command_id="c-down", target_branch="maicraft", source_branch="maibot", action="wake")
+    )
+    await until(lambda: len(harness.commands.acks) == 3)
+    assert harness.commands.acks[2][:3] == ("c-down", "rejected", "server_offline")
+    assert harness.supervisor.state is LifecycleState.STANDBY
+    await harness.stop()
+
+
+async def test_on_demand_voluntary_leave_game_sleeps_and_returns_to_standby() -> None:
+    """角色调用 leave_game 主动下线：不重启 agent，签入 MaiGO、请求 mod 优雅休眠并回到待命不再自醒。"""
+    maigo = FakeMaigoSessionHooks()
+    harness = OnDemandHarness(maigo=maigo)
+    harness.statuses("SERVER_BOT_ONLINE", "SERVER_BOT_ONLINE")
+    harness.http.reply("POST", "/control/sleep", 200, json.dumps({"ok": True}))
+    harness.start()
+    await until(lambda: harness.agent.entered_run.is_set())
+    assert maigo.calls == ["begin"]
+
+    harness.agent.request_leave("玩累了先下线歇会")
+    await until(lambda: harness.supervisor.state is LifecycleState.STANDBY)
+    await pump(40)
+
+    assert harness.agent.begins == 1  # 绝不误当成意外崩溃重启
+    assert maigo.calls == ["begin", "end"]
+    sleep_posts = [body for method, url, body, _h in harness.http.requests if method == "POST" and "/sleep" in url]
+    assert sleep_posts == [{"mode": "graceful", "reason": "玩累了先下线歇会"}]
+    assert harness.wake_requests() == []  # 回到待命后不再自醒
+    await harness.stop()
+
+
+async def test_on_demand_external_sleep_command_logs_out_and_acks() -> None:
+    """收到外部 sleep 指令：立刻停 agent、签入 MaiGO、优雅下线并回执 slept。"""
+    maigo = FakeMaigoSessionHooks()
+    harness = OnDemandHarness(maigo=maigo)
+    harness.statuses("SERVER_BOT_ONLINE", "SERVER_BOT_ONLINE")
+    harness.http.reply("POST", "/control/sleep", 200, json.dumps({"ok": True}))
+    harness.start()
+    await until(lambda: harness.agent.entered_run.is_set())
+
+    harness.commands.push(
+        BranchCommandMessage(
+            command_id="cmd-sleep-1",
+            target_branch="maicraft",
+            source_branch="maibot",
+            action="sleep",
+            reason="群里决定先下线休息",
+        )
+    )
+    await until(lambda: len(harness.commands.acks) == 1)
+    assert harness.commands.acks[0][:3] == ("cmd-sleep-1", "completed", "slept")
+    assert harness.supervisor.state is LifecycleState.STANDBY
+    assert maigo.calls == ["begin", "end"]
+
+    # 待命状态下再收到 sleep：直接回执 already_offline
+    harness.commands.push(
+        BranchCommandMessage(command_id="cmd-sleep-2", target_branch="maicraft", source_branch="maibot", action="sleep")
+    )
+    await until(lambda: len(harness.commands.acks) == 2)
+    assert harness.commands.acks[1][:3] == ("cmd-sleep-2", "completed", "already_offline")
+    await harness.stop()
+
+
+async def test_on_demand_mod_offline_resumes_when_players_online_else_standby() -> None:
+    """按需模式下遇到 mod 单趟下线：有真实玩家在服时无缝接续一次，无人时回到待命。"""
+    harness = OnDemandHarness()
+    harness.statuses("SERVER_BOT_ONLINE", "OFFLINE", "OFFLINE", "SERVER_BOT_ONLINE", "OFFLINE")
+    harness.wake_replies((200, flat_control_status_snapshot("SERVER_BOT_ONLINE")))
+    harness.http.reply("POST", "/control/sleep", 200, json.dumps({"ok": True}))
+    harness.start()
+    # 第一趟：有玩家在（quiet=False），被 mod 掐断后无缝续接一次
+    await until(lambda: harness.agent.begins == 2 and harness.agent.entered_run.is_set())
+    assert len(harness.wake_requests()) == 1
+
+    # 第二趟：切到安静（服务器没人），再被 mod 掐断后回到待命不再自醒
+    harness.agent.quiet = True
+    await until(lambda: harness.supervisor.state is LifecycleState.STANDBY)
+    await pump(40)
+    assert len(harness.wake_requests()) == 1
     await harness.stop()

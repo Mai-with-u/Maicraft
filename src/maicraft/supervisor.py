@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 from maicraft.config import MaicraftConfig
 from maicraft.control_client import ControlClient, ControlRejected, ControlUnavailable
 from maicraft.guardrail import WakePlan, guardrail_of, wake_moment
-from maicraft.maigo_adapter import MaigoSessionHooks
+from maicraft.maigo_adapter import BranchCommandMessage, MaigoCommandChannel, MaigoSessionHooks
 from maicraft.storage import LocalStore
 from maicraft.utils.logger import get_logger
 
@@ -42,6 +42,8 @@ LOGOUT_REASON = "agent 进程退出，角色优雅下线"
 # 会话结束的下线原因（写进本地库活动记录）
 SESSION_END_KICKED = "真人客户端上线，角色被顶下线"
 SESSION_END_MOD_OFFLINE = "mod 让角色下线（时段结束或达到单趟上限）"
+SESSION_END_VOLUNTARY = "角色主动下线"
+SESSION_END_EXTERNAL_SLEEP = "收到外部下线指令"
 
 
 class LifecycleState(Enum):
@@ -84,6 +86,7 @@ class Supervisor:
         agent: OnlineAgent,
         store: LocalStore | None = None,
         maigo: MaigoSessionHooks | None = None,
+        commands: MaigoCommandChannel | None = None,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_now: Callable[[], dt.datetime] | None = None,
@@ -92,12 +95,16 @@ class Supervisor:
     ) -> None:
         """组装生命周期主循环。``wall_now`` 回带时区的现在时刻（算作息用），缺省取 UTC 的系统时刻；
         ``rng`` 回 0~1 的随机数（唤醒偏移用），``tz_loader`` 按时区名加载时区，测试里都可注入。
-        ``maigo`` 是联动部署时的 MaiGO 场次钩子（签出/签入），单独部署时不给。
+        ``maigo`` 是联动部署时的 MaiGO 场次钩子（签出/签入），``commands`` 是跨端控制指令通道，
+        单独部署时都不给。
         """
         self._control = control
         self._agent = agent
         # MaiGO 场次钩子；联动部署时上线签出、下线签入，失败只记日志
         self._maigo = maigo
+        # MaiGO 跨端控制指令通道；on_demand / hybrid 模式下接收外部唤醒与下线指令
+        self._commands = commands
+        self._wake_mode = config.server_bot.wake_mode
         # 本地 SQLite 存储；打不开时是 None，会话起止这次不落库
         self._local_store = store
         self._sleep = sleep
@@ -113,6 +120,14 @@ class Supervisor:
         self._online = False
         self._take_over = False
         self._agent_task: asyncio.Task[None] | None = None
+        self._command_task: asyncio.Task[None] | None = None
+        self._command_lock = asyncio.Lock()
+        self._wake_ready_event = asyncio.Event()
+        self._external_sleep_event = asyncio.Event()
+        self._external_sleep_reason = ""
+        self._external_sleep_done: asyncio.Event | None = None
+        self._pending_resume_in_on_demand = False
+        self._voluntary_standby = False
         self._session_row_id: int | None = None
         self._retry_index = 0
         self._next_wake_reason = WAKE_REASON_FIRST
@@ -126,6 +141,9 @@ class Supervisor:
 
     async def run(self) -> None:
         """常驻：被取消时停掉 agent、请求 mod 优雅休眠，然后返回。"""
+        if self._commands is not None and self._wake_mode in ("on_demand", "hybrid"):
+            self._commands.start_command_listener()
+            self._command_task = asyncio.create_task(self._command_loop())
         try:
             await self._lifecycle_loop()
         except asyncio.CancelledError:
@@ -146,21 +164,42 @@ class Supervisor:
             await self._online_session()
 
     async def _startup_dispatch(self) -> None:
-        """启动认处境：上个进程留下的会话直接接管（跳过唤醒）；真人在线就等退服；离线交给唤醒流程。"""
+        """启动认处境：上个进程留下的会话直接接管（跳过唤醒）；真人在线按唤醒模式处理；离线交给唤醒流程。"""
         status = await self._status_backoff()
         state = _state_of(status)
-        logger.info(f"启动：mod 状态 {state}")
+        logger.info(f"启动：mod 状态 {state}（唤醒模式 {self._wake_mode}）")
         if state == "SERVER_BOT_ONLINE":
             logger.info("上个进程留下的会话还在，直接接管")
             self._take_over = True
             return
         if state in ("CLIENT_ONLINE", "HANDING_OVER"):
+            if self._wake_mode == "on_demand":
+                logger.info("按需模式启动时真人客户端在线，保持待命直到收到外部上线指令")
+                return
             self._next_wake_reason = WAKE_REASON_HANDOVER
             await self._wait_client_offline()
 
     async def _wake_until_online(self) -> None:
-        """把角色送进世界为止：出时段先睡到下一窗的唤醒时刻；唤醒被拒按原因分派。"""
+        """把角色送进世界为止：on_demand 待命等外部指令；schedule/hybrid 按作息算唤醒时刻。"""
+        if self._wake_mode == "on_demand":
+            if self._pending_resume_in_on_demand:
+                self._pending_resume_in_on_demand = False
+                if await self._try_resume_once_on_demand():
+                    return
+            logger.info("按需模式待命中，等待外部上线指令")
+            await self._wake_ready_event.wait()
+            self._wake_ready_event.clear()
+            return
+        if self._wake_mode == "hybrid" and self._voluntary_standby:
+            logger.info("角色已主动下线，混合模式保持待命直到收到外部上线指令")
+            await self._wake_ready_event.wait()
+            self._wake_ready_event.clear()
+            self._voluntary_standby = False
+            return
         while True:
+            if self._wake_ready_event.is_set():
+                self._wake_ready_event.clear()
+                return
             status = await self._status_backoff()
             guardrail = guardrail_of(_status_body(status), tz_loader=self._tz_loader)
             now = self._wall_now()
@@ -170,10 +209,57 @@ class Supervisor:
                 logger.info(
                     f"不在允许时段，睡到 {plan.moment.isoformat(timespec='minutes')} 唤醒（{delay_s / 60:.0f} 分钟后）"
                 )
-                await self._sleep(delay_s)
+                if self._wake_mode == "hybrid":
+                    if await self._sleep_or_wake_ready(delay_s):
+                        return
+                else:
+                    await self._sleep(delay_s)
                 continue
             if await self._try_wake(plan):
                 return
+
+    async def _sleep_or_wake_ready(self, delay_s: float) -> bool:
+        """混合模式待命睡眠：期间若收到外部唤醒指令立即中断睡眠并返回 True。"""
+        sleep_task = asyncio.create_task(self._sleep(delay_s))
+        wake_task = asyncio.create_task(self._wake_ready_event.wait())
+        try:
+            await asyncio.wait({sleep_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (sleep_task, wake_task):
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+        if self._wake_ready_event.is_set():
+            self._wake_ready_event.clear()
+            return True
+        return False
+
+    async def _try_resume_once_on_demand(self) -> bool:
+        """按需模式下有玩家在场却触发单趟时长上限时，尝试无缝续接一次；被拒则回待命不死循环。"""
+        try:
+            status = await self._control.status()
+        except ControlUnavailable as exc:
+            logger.warning(f"按需模式接续前查状态失败，转回待命：{exc}")
+            return False
+        state = _state_of(status)
+        if state == "SERVER_BOT_ONLINE":
+            return True
+        if state in ("CLIENT_ONLINE", "HANDING_OVER"):
+            logger.info("按需模式接续时真人客户端已上线，转回待命")
+            return False
+        guardrail = guardrail_of(_status_body(status), tz_loader=self._tz_loader)
+        now = self._wall_now()
+        plan = wake_moment(now, guardrail, max_offset_seconds=0.0, rng=self._rng)
+        if plan.moment > now:
+            logger.info("按需模式接续时已超出允许时段，转回待命")
+            return False
+        try:
+            await self._control.wake(reason=self._next_wake_reason, duration_seconds=plan.duration_seconds)
+            return True
+        except (ControlRejected, ControlUnavailable) as exc:
+            logger.warning(f"按需模式单趟接续唤醒未通过，转回待命：{exc}")
+            return False
 
     async def _try_wake(self, plan: WakePlan) -> bool:
         """尝试一次唤醒；被拒按状态码分派，需要换个处境再来时返回 False。"""
@@ -213,12 +299,14 @@ class Supervisor:
     async def _online_session(self) -> None:
         """在线：跑 agent 主循环，同时按间隔盯 mod 的状态；返回时会话已结束、agent 已停。
 
-        状态变 CLIENT_ONLINE / HANDING_OVER 是被真人顶掉：停 agent、等退服加缓冲，之后
-        主循环重新唤醒。变 OFFLINE 是 mod 主动下线（时段结束、单趟上限、空闲、服务器
-        关闭）：停 agent 后直接返回，仍在时段内时主循环立即重新唤醒，出时段睡到下一窗。
-        控制接口连不上时退避重试并保持监督（服务器重启后角色多半已被 mod 自行下线，
-        状态恢复后会走到 OFFLINE 分支）。
+        状态变 CLIENT_ONLINE / HANDING_OVER 是被真人顶掉：schedule/hybrid 下停 agent 等退服
+        缓冲再重新唤醒，on_demand 下停 agent 直接回待命。变 OFFLINE 是 mod 主动下线：on_demand
+        下仅当仍有真实玩家在服时尝试接续一次，无人时直接回待命；schedule 下按是否仍在时段内
+        决定接续或回待命。角色调用 leave_game 或收到外部 sleep 指令时，立刻优雅下线并回待命。
         """
+        self._external_sleep_event.clear()
+        self._external_sleep_reason = ""
+        self._voluntary_standby = False
         self._online = True
         self._record_session_start()
         await self._agent.begin_online_session()
@@ -226,8 +314,36 @@ class Supervisor:
         self._agent_task = asyncio.create_task(self._agent.run())
         logger.info("agent 主循环已启动")
         while True:
-            await self._sleep(self._poll_s)
-            if self._agent_task.done():
+            await self._wait_online_tick()
+            if self._external_sleep_event.is_set():
+                # 收到外部下线指令：停 agent、签入 MaiGO、请求 mod 优雅休眠后通知回执方
+                self._external_sleep_event.clear()
+                reason = self._external_sleep_reason or SESSION_END_EXTERNAL_SLEEP
+                done_event, self._external_sleep_done = self._external_sleep_done, None
+                logger.info(f"执行外部下线指令：{reason}")
+                await self._stop_agent()
+                self._record_session_end(f"{SESSION_END_EXTERNAL_SLEEP}：{reason}")
+                await self._end_maigo_session()
+                self._online = False
+                self._voluntary_standby = True
+                await self._graceful_sleep(reason)
+                if done_event is not None:
+                    done_event.set()
+                return
+            if self._agent_task is not None and self._agent_task.done():
+                if _agent_leave_requested(self._agent):
+                    # 角色主动调用 leave_game（或按需安静兜底）：不重启 agent，直接优雅下线回待命
+                    reason = _agent_leave_reason(self._agent) or SESSION_END_VOLUNTARY
+                    with suppress(asyncio.CancelledError, Exception):
+                        await self._agent_task
+                    self._agent_task = None
+                    logger.info(f"角色主动下线，结束本次会话：{reason}")
+                    self._record_session_end(f"{SESSION_END_VOLUNTARY}：{reason}")
+                    await self._end_maigo_session()
+                    self._online = False
+                    self._voluntary_standby = True
+                    await self._graceful_sleep(reason)
+                    return
                 logger.warning("agent 主循环提前退出，重新启动")
                 await self._restart_agent()
                 continue
@@ -236,22 +352,212 @@ class Supervisor:
                 continue
             state = _state_of(status)
             if state in ("CLIENT_ONLINE", "HANDING_OVER"):
-                logger.info("真人客户端上线接管，停掉 agent 等退服")
+                logger.info("真人客户端上线接管，停掉 agent")
                 await self._stop_agent()
                 self._record_session_end(SESSION_END_KICKED)
                 await self._end_maigo_session()
                 self._online = False
+                if self._wake_mode == "on_demand":
+                    logger.info("按需模式下被真人顶号，回到待命不自动重连")
+                    return
                 self._next_wake_reason = WAKE_REASON_HANDOVER
                 await self._wait_client_offline()
                 return
             if state == "OFFLINE":
+                was_quiet = self._agent.is_quiet
                 logger.info("mod 让角色下线了，结束这趟会话")
                 await self._stop_agent()
                 self._record_session_end(SESSION_END_MOD_OFFLINE)
                 await self._end_maigo_session()
                 self._online = False
-                self._next_wake_reason = WAKE_REASON_RESUME
+                if self._wake_mode == "on_demand":
+                    if not was_quiet:
+                        logger.info("按需模式下被 mod 下线但仍有玩家在线，尝试接续上线一次")
+                        self._pending_resume_in_on_demand = True
+                        self._next_wake_reason = WAKE_REASON_RESUME
+                    else:
+                        logger.info("按需模式下服务器无人，角色下线后回到待命")
+                else:
+                    self._next_wake_reason = WAKE_REASON_RESUME
                 return
+
+    async def _wait_online_tick(self) -> None:
+        """在线监督等待一拍：轮询间隔、agent 主动退出、外部下线指令三者谁先到就先响应谁。"""
+        sleep_task = asyncio.create_task(self._sleep(self._poll_s))
+        ext_sleep_task = asyncio.create_task(self._external_sleep_event.wait())
+        waitables: set[asyncio.Task[Any]] = {sleep_task, ext_sleep_task}
+        if self._agent_task is not None:
+            waitables.add(self._agent_task)
+        try:
+            await asyncio.wait(waitables, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (sleep_task, ext_sleep_task):
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+    async def _graceful_sleep(self, reason: str) -> None:
+        """请求 mod 让角色优雅休眠；失败只记日志，由 mod 空闲计时兜底。"""
+        logger.info(f"请求 mod 让角色优雅下线：{reason}")
+        try:
+            await self._control.sleep(mode="graceful", reason=reason)
+        except (ControlUnavailable, ControlRejected) as exc:
+            logger.warning(f"优雅下线请求没有成功，角色由 mod 的空闲计时兜底下线：{exc}")
+
+    # ----- 跨端控制指令处理 -----
+
+    async def _command_loop(self) -> None:
+        """后台监听 MaiGO 跨端控制指令并逐条执行与回执。"""
+        assert self._commands is not None
+        while True:
+            cmd = await self._commands.next_command()
+            try:
+                await self._handle_command(cmd)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 单条指令异常不杀死监听循环
+                logger.warning(f"处理跨端指令 {cmd.command_id}({cmd.action}) 出错：{type(exc).__name__}: {exc}")
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="rejected",
+                    outcome="error",
+                    message=f"处理控制指令时出现内部异常：{type(exc).__name__}",
+                )
+
+    async def _handle_command(self, cmd: BranchCommandMessage) -> None:
+        assert self._commands is not None
+        action = cmd.action.strip().lower()
+        if action == "wake":
+            await self._handle_wake_command(cmd)
+            return
+        if action == "sleep":
+            await self._handle_sleep_command(cmd)
+            return
+        await self._commands.ack_command(
+            cmd.command_id,
+            status="rejected",
+            outcome="unsupported_action",
+            message=f"不支持的控制动作：{cmd.action}",
+        )
+
+    async def _handle_wake_command(self, cmd: BranchCommandMessage) -> None:
+        assert self._commands is not None
+        async with self._command_lock:
+            if self._online or self._wake_ready_event.is_set():
+                _notify_agent_external_wake(self._agent, cmd.reason, cmd.requester)
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="completed",
+                    outcome="already_online",
+                    message="角色已经在 Minecraft 服务器里在线，已把消息转告给游戏内的她。",
+                )
+                return
+            try:
+                status = await self._control.status()
+            except ControlUnavailable as exc:
+                logger.warning(f"收到外部唤醒指令但连不上 mod：{exc}")
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="rejected",
+                    outcome="server_offline",
+                    message="现在连不上 Minecraft 服务端控制接口，暂时无法上号。",
+                )
+                return
+            state = _state_of(status)
+            if state == "SERVER_BOT_ONLINE":
+                _notify_agent_external_wake(self._agent, cmd.reason, cmd.requester)
+                self._wake_ready_event.set()
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="completed",
+                    outcome="already_online",
+                    message="角色已经在 Minecraft 服务器里在线，已接管会话并转告。",
+                )
+                return
+            if state in ("CLIENT_ONLINE", "HANDING_OVER"):
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="rejected",
+                    outcome="client_online",
+                    message="真人客户端正在 Minecraft 里在线，服务端角色暂时不能顶号上线。",
+                )
+                return
+            guardrail = guardrail_of(_status_body(status), tz_loader=self._tz_loader)
+            now = self._wall_now()
+            plan = wake_moment(now, guardrail, max_offset_seconds=0.0, rng=self._rng)
+            if plan.moment > now:
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="rejected",
+                    outcome="outside_allowed_window",
+                    message="当前不在 Minecraft 服务端允许自动上线的时段内。",
+                )
+                return
+            wake_reason = f"QQ 自主决定上线：{cmd.reason}" if cmd.reason else "收到外部指令，角色上线"
+            try:
+                await self._control.wake(reason=wake_reason, duration_seconds=plan.duration_seconds)
+            except ControlRejected as rejected:
+                outcome, msg = _classify_wake_rejection(rejected)
+                logger.info(f"外部唤醒指令被 mod 拒绝（{outcome}）：{msg}")
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="rejected",
+                    outcome=outcome,
+                    message=msg,
+                )
+                return
+            except ControlUnavailable as exc:
+                logger.warning(f"外部唤醒请求发送失败：{exc}")
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="rejected",
+                    outcome="server_offline",
+                    message="Minecraft 服务端暂时不可达，这次没能上线。",
+                )
+                return
+            _notify_agent_external_wake(self._agent, cmd.reason, cmd.requester)
+            self._wake_ready_event.set()
+            logger.info(f"已响应外部唤醒指令（{cmd.command_id}），角色进入 Minecraft 服务器")
+            await self._commands.ack_command(
+                cmd.command_id,
+                status="completed",
+                outcome="woken",
+                message="已上线进入 Minecraft 服务器。",
+            )
+
+    async def _handle_sleep_command(self, cmd: BranchCommandMessage) -> None:
+        assert self._commands is not None
+        async with self._command_lock:
+            if not self._online:
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="completed",
+                    outcome="already_offline",
+                    message="角色本来就没在 Minecraft 服务器里在线。",
+                )
+                return
+            done_event = asyncio.Event()
+            self._external_sleep_done = done_event
+            self._external_sleep_reason = cmd.reason or SESSION_END_EXTERNAL_SLEEP
+            self._external_sleep_event.set()
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=AGENT_STOP_TIMEOUT_S + 5.0)
+            except asyncio.TimeoutError:
+                logger.warning(f"等待外部下线指令 {cmd.command_id} 收尾超时")
+                await self._commands.ack_command(
+                    cmd.command_id,
+                    status="rejected",
+                    outcome="sleep_timeout",
+                    message="已触发下线但收尾耗时过长，请稍后确认状态。",
+                )
+                return
+            await self._commands.ack_command(
+                cmd.command_id,
+                status="completed",
+                outcome="slept",
+                message="已优雅下线离开 Minecraft 服务器并进入待命。",
+            )
 
     def _record_session_start(self) -> None:
         """上线会话开始记一行；结束时按这一行补下线原因。写坏了只记日志。"""
@@ -319,18 +625,19 @@ class Supervisor:
             logger.warning(f"agent 主循环退出异常：{type(exc).__name__}: {exc}")
 
     async def _wind_down(self) -> None:
-        """退出收尾：停掉 agent；角色还在世界里就请求 mod 优雅休眠。收尾本身不再抛异常。"""
+        """退出收尾：停掉跨端指令监听与 agent；角色还在世界里就请求 mod 优雅休眠。收尾本身不再抛异常。"""
         try:
+            cmd_task, self._command_task = self._command_task, None
+            if cmd_task is not None:
+                cmd_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await cmd_task
             await self._stop_agent()
             if self._online:
                 self._record_session_end(LOGOUT_REASON)
                 await self._end_maigo_session()
                 self._online = False
-                logger.info("请求 mod 让角色优雅下线")
-                try:
-                    await self._control.sleep(mode="graceful", reason=LOGOUT_REASON)
-                except (ControlUnavailable, ControlRejected) as exc:
-                    logger.warning(f"优雅下线请求没有成功，角色由 mod 的空闲计时兜底下线：{exc}")
+                await self._graceful_sleep(LOGOUT_REASON)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 收尾失败不影响进程退出
@@ -380,3 +687,31 @@ def _status_body(status: dict[str, Any]) -> dict[str, Any]:
 
 def _state_of(status: dict[str, Any]) -> str:
     return str(_status_body(status).get("state") or "")
+
+
+def _agent_leave_requested(agent: OnlineAgent) -> bool:
+    return bool(getattr(agent, "leave_requested", False))
+
+
+def _agent_leave_reason(agent: OnlineAgent) -> str:
+    return str(getattr(agent, "leave_reason", "") or "").strip()
+
+
+def _notify_agent_external_wake(agent: OnlineAgent, reason: str, requester: str) -> None:
+    notifier = getattr(agent, "note_external_wake", None)
+    if callable(notifier):
+        notifier(reason, requester)
+
+
+def _classify_wake_rejection(rejected: ControlRejected) -> tuple[str, str]:
+    """把 mod /control/wake 的拒绝响应归类为跨端回执用的标准结果码与中文说明。"""
+    code = (rejected.code or "").strip().lower()
+    if rejected.status_code == 409 or code in ("client_online", "handing_over"):
+        return "client_online", rejected.message or "真人客户端正在游戏里在线，服务端角色暂时不能顶号。"
+    if rejected.status_code == 403 or code == "outside_allowed_window":
+        return "outside_allowed_window", rejected.message or "当前不在服务端允许自动上线的时段内。"
+    if code == "low_tps":
+        return "low_tps", rejected.message or "服务器当前 TPS 偏低，暂不允许自动上线。"
+    if code == "disabled":
+        return "server_disabled", rejected.message or "服务端暂未开启服务端角色模式。"
+    return code or f"http_{rejected.status_code}", rejected.message or "服务端拒绝了本次上线请求。"

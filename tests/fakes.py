@@ -920,3 +920,49 @@ def flat_control_status_snapshot(state: str, guardrail: dict[str, Any] | None = 
             "guardrail": guardrail if guardrail is not None else {},
         }
     )
+
+
+class FakeOnDemandOnlineAgent(FakeOnlineAgent):
+    """支持主动下线与外部唤醒记录的假 OnlineAgent（只追加新类，不改已有 FakeOnlineAgent）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.leave_requested = False
+        self.leave_reason = ""
+        self.external_wakes: list[tuple[str, str]] = []
+
+    async def begin_online_session(self) -> None:
+        self.leave_requested = False
+        self.leave_reason = ""
+        self._stop_requested.clear()
+        await super().begin_online_session()
+
+    def note_external_wake(self, reason: str, requester: str = "") -> None:
+        self.external_wakes.append((reason, requester))
+
+    def request_leave(self, reason: str = "玩累了先休息") -> None:
+        """模拟角色在游戏内主动调用 leave_game 后退出主循环。"""
+        self.leave_requested = True
+        self.leave_reason = reason
+        self._stop_requested.set()
+
+
+class FakeMaigoCommandChannel:
+    """跨端控制指令通道假件：测试直接 push 指令，不联网、不睡真实时间。"""
+
+    def __init__(self) -> None:
+        self.started = False
+        self._queue: asyncio.Queue[Any] = asyncio.Queue()
+        self.acks: list[tuple[str, str, str, str]] = []
+
+    def start_command_listener(self) -> None:
+        self.started = True
+
+    def push(self, command: Any) -> None:
+        self._queue.put_nowait(command)
+
+    async def next_command(self) -> Any:
+        return await self._queue.get()
+
+    async def ack_command(self, command_id: str, *, status: str, outcome: str, message: str) -> None:
+        self.acks.append((command_id, status, outcome, message))

@@ -259,7 +259,7 @@ def _run_resident_locked(config: MaicraftConfig, *, wall_now: Callable[[], dt.da
         if maigo is not None:
             await maigo.start()
         agent = build_agent(config, mod, store, maigo)
-        supervisor = Supervisor(config, control=control, agent=agent, store=store, maigo=maigo)
+        supervisor = Supervisor(config, control=control, agent=agent, store=store, maigo=maigo, commands=maigo)
         runner = asyncio.create_task(supervisor.run())
         _install_stop_handler(runner, lambda: mark_stop("SIGTERM"))
         try:
