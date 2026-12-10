@@ -51,6 +51,12 @@ def test_other_body_events_carry_without_waking() -> None:
         assert decision.message == "[角色] 别的事"
 
 
+def test_player_body_language_wakes_model() -> None:
+    result = body_event({"kind": "player_body_language", "message": "Steve 朝你挥了挥手"})
+    assert result.wake is True
+    assert result.message == "[角色] Steve 朝你挥了挥手"
+
+
 def test_goal_finished_wakes_with_finish_notice() -> None:
     run = _run(state="finished", result={"status": "done", "summary": "砍了 5 块原木"})
     decision = goal_finished(run, "站在树下，拿着石斧")

@@ -119,12 +119,24 @@ long_term_goal = ""
 keep_recent_results = 6
 # 每轮记忆背景一节的总字符上限，超了就截断
 memory_context_max_chars = 1500
+# 补充到系统提示词末尾的人设与说话风格说明
+persona_prompt = ""
+# 外部人设文件路径（相对配置目录或工作目录），启动时读入系统提示词末尾
+persona_file = ""
+# 跨轮保留对话历史的总字符上限
+history_max_chars = 32000
 
 [chat]
 # 除角色名之外还接受哪些称呼
 mention_names = []
 # 把相邻消息合并处理的等待毫秒数
 batch_window_ms = 2000
+# 附近玩家无点名直接唤醒的距离门槛（米）；设为 0 可关闭按距离唤醒
+nearby_distance = 24.0
+# 近期对话对象的免点名唤醒时间窗（毫秒）
+partner_window_ms = 120000
+# 最近双向对话窗保留的时长上限（毫秒）
+recent_ttl_ms = 600000
 
 [maigo]
 # 是否启用 Maigo 对接

@@ -259,7 +259,19 @@ level = "DEBUG"
     # 新段是模板默认值
     with open(template_dir / "config.toml", "rb") as f:
         data = tomllib.load(f)
-    assert data["chat"] == {"mention_names": [], "batch_window_ms": 2000}
+    assert data["chat"] == {
+        "mention_names": [],
+        "batch_window_ms": 2000,
+        "nearby_distance": 24.0,
+        "partner_window_ms": 120000,
+        "recent_ttl_ms": 600000,
+    }
+    assert config.agent.persona_prompt == ""
+    assert config.agent.persona_file == ""
+    assert config.agent.history_max_chars == 32000
+    assert config.chat.nearby_distance == 24.0
+    assert config.chat.partner_window_ms == 120000
+    assert config.chat.recent_ttl_ms == 600000
     assert data["maigo"] == {
         "enabled": False,
         "url": "http://127.0.0.1:8768",

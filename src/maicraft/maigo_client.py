@@ -88,6 +88,13 @@ class MaigoClient:
         """回执一条跨端控制指令的执行结果（POST /api/v1/branches/{branch_id}/commands/{command_id}/ack）。"""
         return await self._request("POST", f"/api/v1/branches/{branch_id}/commands/{command_id}/ack", body)
 
+    async def resolve_promise(
+        self, anchor_id: int, *, status: str = "closed", note: str = "", branch_id: str = ""
+    ) -> tuple[int, Any]:
+        """独立结案或作废一条跨端约定（POST /api/v1/promises/{anchor_id}/resolve）。"""
+        body = {"status": status, "note": note[:400], "branch_id": branch_id[:64]}
+        return await self._request("POST", f"/api/v1/promises/{anchor_id}/resolve", body)
+
     async def iter_notifications(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """订阅 MaiGO 实时通知 SSE 流，按条产出 ``(event_name, json_dict)``。
 

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from maicraft.storage import (
@@ -147,17 +147,19 @@ class MemoryTools:
         *,
         get_save_id: Callable[[], str],
         now_ms: Callable[[], int],
+        resolve_remote_commitment: Callable[[int, str, str], Awaitable[bool]] | None = None,
     ) -> None:
         """``store`` 是本地库（打不开降级时是 None，所有写入驳回）；``get_save_id`` 回当前存档编号。"""
         self._store = store
         self._get_save_id = get_save_id
         self._now_ms = now_ms
+        self._resolve_remote_commitment = resolve_remote_commitment
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
         if name == "set_player_card":
             return self._set_player_card(arguments)
         if name == "record_commitment":
-            return self._record_commitment(arguments)
+            return await self._record_commitment(arguments)
         if name == "add_rule":
             return self._add_fact("规矩", "rules", RULES_MAX_PER_SAVE, RULE_CONTENT_MAX_CHARS, arguments)
         if name == "add_world_fact":
@@ -200,13 +202,13 @@ class MemoryTools:
 
     # ----- 约定 -----
 
-    def _record_commitment(self, arguments: dict[str, Any]) -> str:
+    async def _record_commitment(self, arguments: dict[str, Any]) -> str:
         store = self._require_store()
         if store is None:
             return "本地记忆这次写不了：本地数据库不可用。"
         status = arguments.get("status")
         if status is not None:
-            return self._close_commitment(store, arguments)
+            return await self._close_commitment(store, arguments)
         return self._add_commitment(store, arguments)
 
     def _add_commitment(self, store: LocalStore, arguments: dict[str, Any]) -> str:
@@ -254,7 +256,7 @@ class MemoryTools:
         self._audit(accepted=True, tool="record_commitment", detail=summary)
         return f"已采纳：{summary}。"
 
-    def _close_commitment(self, store: LocalStore, arguments: dict[str, Any]) -> str:
+    async def _close_commitment(self, store: LocalStore, arguments: dict[str, Any]) -> str:
         commitment_id = arguments.get("commitment_id")
         status = str(arguments.get("status") or "")
         reason = str(arguments.get("reason") or "").strip()
@@ -272,7 +274,20 @@ class MemoryTools:
         if not reason:
             return self._reject("record_commitment", "", "关约定要给 reason 说明结果", "写清楚为什么关再试")
         row = store.query("SELECT * FROM commitments WHERE id = ?", (commitment_id,))
-        if not row or str(row[0]["status"]) != COMMITMENT_OPEN:
+        if not row:
+            if self._resolve_remote_commitment is not None:
+                resolved_remote = await self._resolve_remote_commitment(commitment_id, status, reason)
+                if resolved_remote:
+                    summary = f"关约定 #{commitment_id} 为 {status}：{reason}（同步 MaiGO）"
+                    self._audit(accepted=True, tool="record_commitment", detail=summary)
+                    return f"已采纳：{summary}。"
+            return self._reject(
+                "record_commitment",
+                "",
+                f"没有编号 {commitment_id} 的开放约定",
+                "先用 recall 查确认编号；已经关过的约定不用再关",
+            )
+        if str(row[0]["status"]) != COMMITMENT_OPEN:
             return self._reject(
                 "record_commitment",
                 "",

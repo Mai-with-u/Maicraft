@@ -563,3 +563,18 @@ async def test_sse_branch_command_enqueues_without_polling(tmp_path: Path) -> No
         assert cmd.requester == "测试玩家"
     finally:
         await adapter.close()
+
+
+async def test_resolve_promise_returns_bool_on_http_and_error(tmp_path: Path) -> None:
+    adapter, _wall, http = make_adapter(tmp_path)
+    http.reply("POST", "/api/v1/promises/42/resolve", 200, json.dumps({"ok": True, "anchor_id": 42, "updated": True}))
+    assert await adapter.resolve_promise(42, status="closed", note="完成啦") is True
+    assert request_bodies(http, "POST", "/api/v1/promises/42/resolve") == [
+        {"status": "closed", "note": "完成啦", "branch_id": "maicraft"}
+    ]
+
+    http.reply("POST", "/api/v1/promises/99/resolve", 404, json.dumps({"detail": "missing"}))
+    assert await adapter.resolve_promise(99, status="void", note="找不到") is False
+
+    http.send_error = OSError("连接超时")
+    assert await adapter.resolve_promise(100, status="closed", note="网络断了") is False

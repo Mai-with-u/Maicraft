@@ -323,3 +323,62 @@ def test_add_names_extends_wake_names_at_runtime() -> None:
     filter_.add(ChatMessage(cursor=3, kind="player", sender="Steve", text="Mai 在吗"))
     now_ms[0] += 5000
     assert len(filter_.take_due()) == 1
+
+
+def test_nearby_distance_wakes_while_distant_chat_does_not() -> None:
+    clock = FakeClock()
+    chat_filter = make_filter(clock, nearby_distance=24.0)
+    chat_filter.add(player(1, "Alex", "在忙吗", sender_distance=40.0))
+    clock.advance(2000)
+    assert chat_filter.take_due() == []
+
+    chat_filter.add(player(2, "Bob", "顺路问一句", sender_distance=12.0))
+    clock.advance(2000)
+    due = chat_filter.take_due()
+    assert [m.sender for m in due] == ["Bob"]
+
+
+def test_partner_window_wakes_followups_until_expired() -> None:
+    clock = FakeClock()
+    chat_filter = make_filter(clock, partner_window_ms=30_000, nearby_distance=24.0)
+    chat_filter.add(player(1, "Steve", "Mai 在吗"))
+    clock.advance(2000)
+    assert len(chat_filter.take_due()) == 1
+
+    # 对话对象窗口内即使没点名也没报距离，追问仍唤醒
+    clock.advance(5000)
+    chat_filter.add(player(2, "Steve", "那木头放哪了"))
+    clock.advance(2000)
+    assert [m.text for m in chat_filter.take_due()] == ["那木头放哪了"]
+
+    # 超出窗口后再说话且超距离，不再唤醒
+    clock.advance(35_000)
+    chat_filter.add(player(3, "Steve", "随便聊聊", sender_distance=50.0))
+    clock.advance(2000)
+    assert chat_filter.take_due() == []
+
+
+def test_system_presence_noise_filtered_from_recent_and_dialogue() -> None:
+    clock = FakeClock()
+    chat_filter = make_filter(clock)
+    chat_filter.add(ChatMessage(cursor=1, kind="system", text="Steve 加入了游戏"))
+    chat_filter.add(ChatMessage(cursor=2, kind="system", text="Steve left the game"))
+    chat_filter.add(ChatMessage(cursor=3, kind="system", text="服务器即将保存"))
+    clock.advance(2000)
+    assert chat_filter.take_due() == []
+    assert [m.text for m in chat_filter.recent()] == ["服务器即将保存"]
+
+
+def test_bidirectional_dialogue_window_records_self_and_expires_old() -> None:
+    clock = FakeClock(now_ms=10_000)
+    chat_filter = make_filter(clock, recent_ttl_ms=60_000)
+    chat_filter.add(player(1, "Alex", "你好呀", sender_distance=8.0))
+    clock.advance(5_000)
+    chat_filter.record_self_chat("我正准备去砍树")
+    clock.advance(10_000)
+    lines = chat_filter.recent_dialogue()
+    assert any("[游戏公屏] Alex：你好呀" in line and "距 8m" in line for line in lines)
+    assert any("[我]：我正准备去砍树" in line and "10秒前" in line for line in lines)
+
+    clock.advance(70_000)
+    assert chat_filter.recent_dialogue() == []

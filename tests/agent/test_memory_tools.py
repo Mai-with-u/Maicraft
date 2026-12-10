@@ -179,6 +179,31 @@ async def test_close_commitment_status_and_reason(tmp_path: Path) -> None:
     assert "驳回" in result and "开放约定" in result
 
 
+async def test_close_commitment_falls_back_to_remote_when_missing_locally(tmp_path: Path) -> None:
+    store = open_local_store(tmp_path / "maicraft.db")
+    calls: list[tuple[int, str, str]] = []
+
+    async def fake_resolve(anchor_id: int, status: str, reason: str) -> bool:
+        calls.append((anchor_id, status, reason))
+        return anchor_id == 88
+
+    tools = MemoryTools(
+        store,
+        get_save_id=lambda: "save-1",
+        now_ms=lambda: NOW_MS,
+        resolve_remote_commitment=fake_resolve,
+    )
+    ok_reply = await tools.call(
+        "record_commitment", {"commitment_id": 88, "status": "closed", "reason": "已经在服里兑现"}
+    )
+    assert "已采纳" in ok_reply and "同步 MaiGO" in ok_reply
+    assert calls == [(88, "closed", "已经在服里兑现")]
+    assert "88" in str(_milestones(store)[0]["summary"])
+
+    fail_reply = await tools.call("record_commitment", {"commitment_id": 89, "status": "void", "reason": "不存在"})
+    assert "驳回" in fail_reply and "没有编号 89" in fail_reply
+
+
 # ----- 规矩与世界事实 -----
 
 

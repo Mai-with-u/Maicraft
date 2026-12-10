@@ -98,3 +98,19 @@ async def test_non_json_body_is_returned_as_text():
 
     assert status == 502
     assert body == "bad gateway"
+
+
+async def test_resolve_promise_posts_exact_schema_and_url():
+    http = FakeControlHttp()
+    http.reply("POST", "/api/v1/promises/15/resolve", 200, json.dumps({"ok": True, "anchor_id": 15, "updated": True}))
+    client = make_client(http, token="secret")
+
+    status, reply = await client.resolve_promise(15, status="closed", note="桥修好了", branch_id="maicraft")
+
+    method, url, body, headers = http.requests[0]
+    assert method == "POST"
+    assert url == "http://127.0.0.1:8768/api/v1/promises/15/resolve"
+    assert body == {"status": "closed", "note": "桥修好了", "branch_id": "maicraft"}
+    assert headers == {"Authorization": "Bearer secret"}
+    assert status == 200
+    assert reply["updated"] is True

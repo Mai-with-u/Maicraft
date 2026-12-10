@@ -219,6 +219,9 @@ class AgentConfig(BaseModel):
     memory_context_max_chars: int = Field(
         default=1500, ge=100, le=20000, description="每轮记忆背景一节的总字符上限，超了就截断"
     )
+    persona_prompt: str = Field(default="", description="补充到系统提示词末尾的人设与说话风格说明")
+    persona_file: str = Field(default="", description="外部人设文件路径，启动时读入系统提示词末尾")
+    history_max_chars: int = Field(default=32000, ge=2000, le=200000, description="跨轮保留对话历史的总字符上限")
 
 
 class ChatConfig(BaseModel):
@@ -228,6 +231,13 @@ class ChatConfig(BaseModel):
 
     mention_names: list[str] = Field(default_factory=list, description="除角色名之外还接受哪些称呼")
     batch_window_ms: int = Field(default=2000, ge=200, le=10000, description="把相邻消息合并处理的等待毫秒数")
+    nearby_distance: float = Field(default=24.0, ge=0.0, le=256.0, description="附近玩家无点名直接唤醒的距离门槛（米）")
+    partner_window_ms: int = Field(
+        default=120_000, ge=0, le=3_600_000, description="近期对话对象免点名唤醒时间窗（毫秒）"
+    )
+    recent_ttl_ms: int = Field(
+        default=600_000, ge=10_000, le=3_600_000, description="最近双向对话窗保留的时长上限（毫秒）"
+    )
 
 
 class MaigoConfig(BaseModel):

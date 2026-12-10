@@ -317,6 +317,23 @@ class MaigoAdapter:
         if http_status != 200:
             logger.warning(f"MaiGO 指令回执被拒（{command_id}，HTTP {http_status}）")
 
+    async def resolve_promise(self, anchor_id: int, *, status: str = "closed", note: str = "") -> bool:
+        """请求 MaiGO 结案或作废一条跨端约定；成功返回 True，失败仅记日志不拖垮主循环。"""
+        try:
+            http_status, _reply = await self._client.resolve_promise(
+                anchor_id,
+                status=status,
+                note=note,
+                branch_id=self._config.branch_id,
+            )
+        except MaigoUnavailable as exc:
+            logger.warning(f"MaiGO 约定结案失败（#{anchor_id}）：{exc}")
+            return False
+        if 200 <= http_status < 300:
+            return True
+        logger.warning(f"MaiGO 约定结案返回异常状态码（#{anchor_id}）：HTTP {http_status}")
+        return False
+
     async def poll_pending_commands_once(self) -> int:
         """主动补拉一次发往本分支的待执行指令并去重入队，返回本次新入队条数。"""
         if self._blocked:

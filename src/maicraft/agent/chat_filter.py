@@ -49,6 +49,27 @@ _STRONG_SENTENCE_SPLIT_RE = re.compile(r"[^\n。！？!?…]+(?:[。！？!?…]
 _SECONDARY_CLAUSE_SPLIT_RE = re.compile(r"[^；;，,、：:]+(?:[；;，,、：:]+[”’」』）)\]]*)?")
 
 
+_SYSTEM_PRESENCE_NOISE = ("加入了游戏", "退出了游戏", "joined the game", "left the game")
+
+
+def _is_system_presence_noise(message: ChatMessage) -> bool:
+    """玩家进退服播报已在事件流单独处理，公屏窗口不再重复收录或因此唤醒。"""
+    if message.kind != "system" and message.sender.strip():
+        return False
+    low = message.text.casefold()
+    return any(phrase in low for phrase in _SYSTEM_PRESENCE_NOISE)
+
+
+def _format_relative_age(age_ms: int) -> str:
+    """把经过的毫秒数转成模型一眼看懂的中文相对时间。"""
+    clamped = max(0, int(age_ms))
+    if clamped < 5_000:
+        return "刚刚"
+    if clamped < 60_000:
+        return f"{clamped // 1000}秒前"
+    return f"{clamped // 60_000}分钟前"
+
+
 def _sender_key(sender: str) -> str:
     """发言人归一化键（去空白、大小写不敏感）。"""
     return (sender or "").strip().casefold()
@@ -107,8 +128,23 @@ class _PendingMessage:
     repeat: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class _DialogueEntry:
+    """最近双向对话窗里的一条消息（玩家或机器人自己发出）。"""
+
+    direction: str
+    sender: str
+    text: str
+    private: bool
+    distance: float | None
+    timestamp_ms: int
+    cursor: int | None = None
+    repeat: int = 1
+    target: str | None = None
+
+
 class ChatFilter:
-    """游戏公屏筛选：合批待唤醒消息、防止刷屏频繁唤醒、维护最近的聊天记录。"""
+    """游戏公屏筛选：合批待唤醒消息、防止刷屏频繁唤醒、维护最近双向对话窗。"""
 
     def __init__(
         self,
@@ -122,6 +158,9 @@ class ChatFilter:
         wake_cooldown_after: int = 3,
         wake_cooldown_ms: int = 6000,
         max_recent: int = 16,
+        nearby_distance: float = 24.0,
+        partner_window_ms: int = 120_000,
+        recent_ttl_ms: int = 600_000,
     ) -> None:
         self._names = tuple(sorted({_content_key(name) for name in names if name and name.strip()}))
         self._clock_ms = clock_ms
@@ -132,6 +171,9 @@ class ChatFilter:
         self._wake_cooldown_after = max(1, int(wake_cooldown_after))
         self._wake_cooldown_ms = max(0, int(wake_cooldown_ms))
         self._max_recent = max(1, int(max_recent))
+        self._nearby_distance = max(0.0, float(nearby_distance))
+        self._partner_window_ms = max(0, int(partner_window_ms))
+        self._recent_ttl_ms = max(1, int(recent_ttl_ms))
 
         self._seq = 0
         # 当前合批窗口及其到点时刻（batch 为空表示没有打开的窗口）
@@ -143,19 +185,59 @@ class ChatFilter:
         self._cooldown_active = False
         # 最近的聊天记录（点名与没点名的都算，旧的在前）
         self._recent: deque[ChatMessage] = deque(maxlen=self._max_recent)
+        # 近期正在对话的玩家 -> 最近互动时刻（毫秒）
+        self._partners: dict[str, int] = {}
+        # 双向对话窗（玩家来话与机器人自己的回应）
+        self._dialogue: deque[_DialogueEntry] = deque(maxlen=self._max_recent * 2)
 
     def add_names(self, names: Sequence[str]) -> None:
         """运行时追加点名名字（如读到角色在游戏里的名字之后）；重复的忽略。"""
         fresh = {_content_key(name) for name in names if name and name.strip()}
         self._names = tuple(sorted(set(self._names) | fresh))
 
-    def add(self, message: ChatMessage) -> None:
-        """收到一条公屏消息：私聊和点名的进待唤醒合批；其余只进最近的聊天记录。"""
+    def note_partner(self, sender: str) -> None:
+        """登记近期活跃对话对象，使其在时间窗内后续追问免点名即可唤醒。"""
+        key = _sender_key(sender)
+        if not key:
+            return
         now = int(self._clock_ms())
+        self._partners[key] = now
+
+    def record_self_chat(self, text: str, *, target: str | None = None) -> None:
+        """把机器人自己刚发出的公屏或私聊消息写进双向对话窗。"""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        now = int(self._clock_ms())
+        self._prune_expired(now)
+        self._dialogue.append(
+            _DialogueEntry(
+                direction="out",
+                sender="",
+                text=clean,
+                private=bool(target),
+                distance=None,
+                timestamp_ms=now,
+                cursor=None,
+                repeat=1,
+                target=target.strip() if target else None,
+            )
+        )
+        if target:
+            self.note_partner(target)
+
+    def add(self, message: ChatMessage) -> None:
+        """收到一条公屏消息：过滤进退服噪声后按 4 档策略判断是否进待唤醒合批。"""
+        now = int(self._clock_ms())
+        self._prune_expired(now)
+        if _is_system_presence_noise(message):
+            return
         self._remember_recent(message, now)
 
-        if message.kind != "player" or not self._should_wake(message):
+        if message.kind != "player" or not self._should_wake(message, now):
             return
+        if _sender_key(message.sender):
+            self.note_partner(message.sender)
         self._seq += 1
         incoming = _PendingMessage(seq=self._seq, message=message, content_key=_content_key(message.text))
         self._merge_into_batch(incoming)
@@ -187,27 +269,84 @@ class ChatFilter:
         """最近的聊天记录，旧的在前，最多 ``max_recent`` 条，点名与没点名的都算。"""
         return list(self._recent)
 
+    def recent_dialogue(
+        self,
+        *,
+        now_ms: int | None = None,
+        exclude_cursors: set[int] | None = None,
+        limit: int | None = None,
+    ) -> list[str]:
+        """格式化的近期双向对话窗（含相对时间、距离与自身发言），过期项自动裁剪。"""
+        now = int(self._clock_ms()) if now_ms is None else now_ms
+        self._prune_expired(now)
+        lines: list[str] = []
+        for entry in self._dialogue:
+            if entry.cursor is not None and exclude_cursors and entry.cursor in exclude_cursors:
+                continue
+            age = _format_relative_age(now - entry.timestamp_ms)
+            if entry.direction == "out":
+                out_meta = [age]
+                if entry.target:
+                    out_meta.append(f"私聊 {entry.target}")
+                lines.append(f"[我]：{entry.text}（{'，'.join(out_meta)}）")
+                continue
+            meta_parts = [age]
+            if entry.distance is not None:
+                meta_parts.append(f"距 {entry.distance:.0f}m")
+            if entry.private:
+                meta_parts.append("私聊")
+            meta = "，".join(meta_parts)
+            who = entry.sender or "系统"
+            repeat_tag = f" ×{entry.repeat}" if entry.repeat > 1 else ""
+            lines.append(f"[游戏公屏] {who}：{entry.text}{repeat_tag}（{meta}）")
+        if limit is not None and limit > 0:
+            return lines[-limit:]
+        return lines
+
     def clear(self) -> None:
-        """清空待唤醒合批、唤醒频次记录与最近的聊天记录。"""
+        """清空待唤醒合批、唤醒频次记录、对话对象窗与最近的聊天记录。"""
         self._batch.clear()
         self._batch_due_ms = None
         self._wake_times.clear()
         self._last_wake_ms = None
         self._cooldown_active = False
         self._recent.clear()
+        self._partners.clear()
+        self._dialogue.clear()
 
-    def _should_wake(self, message: ChatMessage) -> bool:
-        """私聊算点名；原话里出现角色名字 / 配置称呼，或事件自带的点名名单里有角色名字，也算点名。
+    def _prune_expired(self, now_ms: int) -> None:
+        if self._partner_window_ms <= 0:
+            self._partners.clear()
+        else:
+            cutoff_partner = now_ms - self._partner_window_ms
+            expired = [key for key, ts in self._partners.items() if ts < cutoff_partner]
+            for key in expired:
+                del self._partners[key]
+        cutoff_recent = now_ms - self._recent_ttl_ms
+        while self._dialogue and self._dialogue[0].timestamp_ms < cutoff_recent:
+            self._dialogue.popleft()
 
-        ``mentions`` 是游戏 @ 功能给出的名单，原话文本里未必有名字（UUID 式点名），
-        所以除了文本匹配也看它；名单匹配与文本匹配同用一套归一化口径。
-        """
+    def _should_wake(self, message: ChatMessage, now_ms: int | None = None) -> bool:
+        """四档唤醒判断：私聊 > 点名/@ > 附近说话（<= nearby_distance） > 近期对话对象。"""
         if message.private:
             return True
         text = _content_key(message.text)
         if text and any(name in text for name in self._names):
             return True
-        return any(name in _content_key(mention) for mention in message.mentions for name in self._names)
+        if any(name in _content_key(mention) for mention in message.mentions for name in self._names):
+            return True
+        sender_key = _sender_key(message.sender)
+        if not sender_key:
+            return False
+        if self._nearby_distance > 0 and message.sender_distance is not None:
+            if message.sender_distance <= self._nearby_distance:
+                return True
+        if self._partner_window_ms > 0:
+            now = int(self._clock_ms()) if now_ms is None else now_ms
+            last_ms = self._partners.get(sender_key)
+            if last_ms is not None and now - last_ms <= self._partner_window_ms:
+                return True
+        return False
 
     def _compute_batch_due_ms(self, now: int) -> int:
         """计算合批窗口的到点时刻：常态为窗口宽，冷却期内至少推到冷却结束。"""
@@ -248,10 +387,11 @@ class ChatFilter:
         self._batch.append(incoming)
 
     def _remember_recent(self, message: ChatMessage, now_ms: int) -> None:
-        """写入最近的聊天记录；相邻同人同文只刷新次数与时刻，不重复占坑。"""
+        """写入最近的聊天记录与双向对话窗；相邻同人同文只刷新次数与时刻，不重复占坑。"""
         content = _content_key(message.text)
         if not content:
             return
+        merged_recent = False
         if self._recent:
             last = self._recent[-1]
             if (
@@ -261,8 +401,33 @@ class ChatFilter:
                 and last.private == message.private
             ):
                 self._recent[-1] = replace(last, repeat=last.repeat + 1)
+                merged_recent = True
+        if not merged_recent:
+            self._recent.append(message)
+
+        direction = "in" if message.kind == "player" else "sys"
+        if self._dialogue:
+            last_entry = self._dialogue[-1]
+            if (
+                last_entry.direction == direction
+                and _sender_key(last_entry.sender) == _sender_key(message.sender)
+                and _content_key(last_entry.text) == content
+                and last_entry.private == message.private
+            ):
+                self._dialogue[-1] = replace(last_entry, timestamp_ms=now_ms, repeat=last_entry.repeat + 1)
                 return
-        self._recent.append(message)
+        self._dialogue.append(
+            _DialogueEntry(
+                direction=direction,
+                sender=message.sender,
+                text=message.text,
+                private=message.private,
+                distance=message.sender_distance,
+                timestamp_ms=now_ms,
+                cursor=message.cursor,
+                repeat=message.repeat,
+            )
+        )
 
 
 def _split_long_clause_safely(clause: str, *, max_len: int) -> list[str]:

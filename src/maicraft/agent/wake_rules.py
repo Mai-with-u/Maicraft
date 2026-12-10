@@ -52,6 +52,8 @@ def body_event(event: dict[str, Any]) -> WakeDecision:
         return WakeDecision(wake=True, message=f"[角色] {message}{_SELF_FIRST_HINT}")
     if kind == "timer_due":
         return WakeDecision(wake=True, message=f"[计时] {message}")
+    if kind == "player_body_language":
+        return WakeDecision(wake=True, message=f"[角色] {message}")
     return WakeDecision(wake=False, message=f"[角色] {message}")
 
 
