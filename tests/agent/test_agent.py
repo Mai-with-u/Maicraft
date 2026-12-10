@@ -19,6 +19,7 @@ from maicraft.agent.mod_protocol import LOOKUP, no_reply, reply_of
 from maicraft.agent.notes import Notes
 from maicraft.config import MaicraftConfig
 from maicraft.mod_client import ModUnavailable
+from maicraft.storage import open_local_store
 from tests.fakes import (
     FakeMod,
     FakeModEndpoint,
@@ -77,8 +78,10 @@ class Harness:
         store: Any | None = None,
         maigo: Any | None = None,
         extra_recall_sources: list[Any] | None = None,
+        clock: ManualClock | None = None,
+        wall_now_ms: Callable[[], int] | None = None,
     ) -> None:
-        self.clock = ManualClock()
+        self.clock = clock or ManualClock()
         self.sleep_calls: list[float] = []
         self.mod = mod or FakeMod(clock=self.clock)
         self.llm = llm or ScriptedLLM()
@@ -110,6 +113,7 @@ class Harness:
             maigo=maigo,
             extra_recall_sources=extra_recall_sources or [],
             clock=self.clock,
+            wall_now_ms=wall_now_ms,
             sleep=sleep,
         )
         self._task: asyncio.Task[None] | None = None
@@ -942,4 +946,116 @@ async def test_rebuild_opening_material_is_byte_stable_on_same_save(tmp_path: Pa
         assert not [w for w in warnings if "稳定前缀" in w]
     finally:
         loguru_logger.remove(handler_id)
+        await harness.stop()
+
+
+async def test_mid_turn_drains_live_chat_between_model_steps(tmp_path: Path) -> None:
+    """多步工具调用之间新到达并到点的公屏消息，在下一步模型调用前注入本轮上下文。"""
+    clock = ManualClock()
+    mod = FakeMod(clock=clock)
+    holder: list[Harness] = []
+
+    async def slow_step_call(name: str, arguments: dict[str, Any]) -> Any:
+        reply = reply_of(await mod.invoke(name, arguments))
+        if holder and name == "observe" and arguments.get("what") == "self" and holder[0].llm.call_count >= 1:
+            chat_message(mod, "Steve", "Mai 帮我留两个橡木")
+            await pump(20)
+            holder[0].clock.advance(3)
+            await pump(10)
+        return reply
+
+    harness = Harness(tmp_path, mod=mod, call=slow_step_call, clock=clock)
+    holder.append(harness)
+    # 第一轮先落 cursor 让 _chat_loop 跳过首次历史页，再在第二轮多步工具调用之间注入实时消息
+    harness.llm.steps.append(llm_text("先看看四周。"))
+    harness.llm.steps.append(llm_tool_call("observe", {"what": "self"}, "step-obs"))
+    harness.llm.steps.append(llm_text("收到，马上帮你留两个。"))
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        await pump(30)
+        harness.mod.body_event("timer_due", "计时到点：检查进度")
+        await until(lambda: harness.llm.call_count >= 3)
+        joined = all_user_text(harness.llm, start=2)
+        assert "执行期间新消息" in joined
+        assert "Mai 帮我留两个橡木" in joined
+    finally:
+        await harness.stop()
+
+
+async def test_all_tool_results_stored_and_history_preserved_across_turns(tmp_path: Path) -> None:
+    """短结果也入 ContextStore，跨轮保留对话历史并在换存档时清空。"""
+    harness = Harness(tmp_path, config=make_config(keep_recent_results=1))
+    harness.llm.steps.append(llm_tool_call("observe", {"what": "scene"}, "c-scene"))
+    harness.llm.steps.append(llm_text("看到一头牛。"))
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 2)
+        await pump()
+        assert harness.agent._store.handle_for("c-scene") == "r1"
+
+        harness.llm.steps.append(llm_tool_call("lookup", {"topic": "knowledge", "id": "building/house"}, "c-doc"))
+        harness.llm.steps.append(llm_text("知道了建房资料。"))
+        harness.mod.body_event("timer_due", "计时到点：检查进度")
+        await until(lambda: harness.llm.call_count >= 4)
+        # 第二轮请求既带跨轮历史，又把更早的 r1 收起并带上参数摘要
+        second_turn_call = harness.llm.calls[3]
+        assert any(
+            '[较早的结果已收起：observe(what=scene)，要原文用 retrieve("r1") 取回]' in str(m.get("content"))
+            for m in second_turn_call
+            if m.get("role") == "tool"
+        )
+        assert any("看到一头牛。" in str(m.get("content")) for m in second_turn_call if m.get("role") == "assistant")
+
+        # 先上报当前世界标识，再换存档时跨轮历史与收起原文一起清空
+        harness.mod.enter_world("aaaaaaaa-1111")
+        await pump(30)
+        harness.mod.change_world()
+        harness.mod.enter_world("bbbbbbbb-2222")
+        await until(lambda: harness.agent._history == [] and len(harness.agent._store) == 0)
+    finally:
+        await harness.stop()
+
+
+async def test_wall_clock_and_persona_injection_and_self_chat_dialogue(tmp_path: Path) -> None:
+    """生产默认使用真实挂钟而非 1970，支持人设文件拼入系统提示词，发出 chat 后进入对话窗。"""
+    persona_path = tmp_path / "persona.md"
+    persona_path.write_text("说话简短自然、爱在游戏里搭话。", encoding="utf-8")
+    cfg = make_config(persona_prompt="先看现场再回复。", persona_file=str(persona_path))
+
+    # 不注入自定义 clock 时，_now_ms 默认返回真实挂钟（远大于 1970 年代）
+    prod_agent = Agent(
+        cfg,
+        llm=ScriptedLLM(),  # type: ignore[arg-type]
+        call=Harness(tmp_path)._call,
+        mod=FakeModEndpoint(FakeMod()),
+        memory=Harness(tmp_path).agent._memory,
+        notes=Notes(tmp_path / "notes-prod"),
+    )
+    assert prod_agent._now_ms() > 1_700_000_000_000
+    assert "## 人设与说话风格" in prod_agent._system_prompt
+    assert "说话简短自然、爱在游戏里搭话。" in prod_agent._system_prompt
+    assert "先看现场再回复。" in prod_agent._system_prompt
+
+    store = open_local_store(tmp_path / "wall.db")
+    harness = Harness(
+        tmp_path,
+        config=cfg,
+        store=store,
+        wall_now_ms=lambda: 1_796_000_000_000,
+    )
+    harness.llm.steps.append(
+        llm_tool_call("execute", {"goal": {"ability": "chat", "parameters": {"message": "我在砍树"}}}, "c-chat")
+    )
+    harness.llm.steps.append(llm_text("回话了。"))
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 2)
+        await pump()
+        rows = harness.store_rows("activity_chat")
+        assert rows and int(rows[0]["at_ms"]) == 1_796_000_000_000
+        assert harness.llm.calls[0][0]["role"] == "system"
+        assert "## 人设与说话风格" in str(harness.llm.calls[0][0]["content"])
+        assert any("[我]：我在砍树" in line for line in harness.agent._chat_filter.recent_dialogue())
+    finally:
         await harness.stop()

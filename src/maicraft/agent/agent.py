@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from enum import Enum
 from pathlib import Path
@@ -24,7 +25,7 @@ from maicraft.utils.logger import get_logger
 
 from ..mod_client import ModUnavailable
 from .chat_filter import ChatFilter, ChatMessage, split_public_chat_message
-from .context import ContextStore, shorten_tool_result, trim_tool_messages
+from .context import ContextStore, compact_history, shorten_tool_result, trim_tool_messages
 from .event_stream import EventStream
 from .goal_registry import GoalRegistry, goal_label, json_text
 from .goal_watch import GoalWatch
@@ -127,12 +128,14 @@ class Agent:
         maigo: MaigoEventReporter | None = None,
         extra_recall_sources: Sequence[RecallSource] = (),
         clock: Callable[[], float] | None = None,
+        wall_now_ms: Callable[[], int] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         """组装常驻主循环。
 
         默认时钟取事件循环的时刻（``_loop_time_s``），因此构造要在运行中的事件循环里做，
         在循环外构造会 RuntimeError；注入 ``clock`` 则不受此限制。
+        ``wall_now_ms`` 单独提供真实挂钟毫秒时间戳，避免把进程单调运行时间当成历史年份。
         ``maigo`` 是联动部署时的 MaiGO 上报钩子（与本地落库同源顺带上报），单独部署时不给。
         ``extra_recall_sources`` 是查记忆工具的额外结果来源（联动时注入 MaiGO 一路）。
         """
@@ -147,15 +150,31 @@ class Agent:
         # MaiGO 上报钩子；单独部署时是 None，所有上报点都不动作
         self._maigo = maigo
         self._clock: Callable[[], float] = clock if clock is not None else self._loop_time_s
+        if wall_now_ms is not None:
+            self._wall_now_ms: Callable[[], int] = wall_now_ms
+        elif clock is not None:
+            # 单测显式注入虚拟单调钟时沿用同源时间戳，保持现有离线回放与召回断言可控
+            self._wall_now_ms = lambda: int(self._clock() * 1000)
+        else:
+            self._wall_now_ms = lambda: int(time.time() * 1000)
         self._sleep = sleep
+        self._system_prompt = _build_system_prompt(config)
         # mod 工具熔断：反复失败的工具快速拒绝，冷却后半开恢复；重连成功时清零
         self._breaker = ToolBreaker(clock_ms=lambda: int(self._clock() * 1000))
 
         self._store = ContextStore()
+        self._history: list[dict[str, Any]] = []
+        self._turn_counter = 0
         self._skills = SkillCatalog(mod)
         # 查记忆工具：本地 SQLite 一路加注入的额外来源；本地库打不开时查询降级成一句说明
         recall = RecallSearch([LocalRecallSource(store), *extra_recall_sources], now_ms=self._now_ms)
-        memory_writer = MemoryTools(store, get_save_id=self._current_save_id, now_ms=self._now_ms)
+        resolve_remote_cb = getattr(maigo, "resolve_promise", None)
+        memory_writer = MemoryTools(
+            store,
+            get_save_id=self._current_save_id,
+            now_ms=self._now_ms,
+            resolve_remote_commitment=resolve_remote_cb if callable(resolve_remote_cb) else None,
+        )
         self._local_tools = LocalTools(
             notes, self._skills, self._store, recall, memory_writer, on_leave_game=self._on_leave_game
         )
@@ -166,6 +185,9 @@ class Agent:
             names=config.chat.mention_names,
             clock_ms=lambda: int(self._clock() * 1000),
             batch_window_ms=config.chat.batch_window_ms,
+            nearby_distance=config.chat.nearby_distance,
+            partner_window_ms=config.chat.partner_window_ms,
+            recent_ttl_ms=config.chat.recent_ttl_ms,
         )
         self._goal_watch = GoalWatch(
             call=self._call,
@@ -208,6 +230,7 @@ class Agent:
         self._empty_turns = 0
         # 这一轮消耗掉的叫醒内容：瞬时失败结束这一轮后，留到重叫醒时刻放回队列
         self._turn_wake_contents: list[str] = []
+        self._turn_chat_batch: list[ChatMessage] = []
         self._replayable_contents: list[str] = []
         self._pending_replay: list[str] = []
         self._replay_at_s: float | None = None
@@ -218,7 +241,13 @@ class Agent:
         self._connect_failures = 0
 
     def _now_ms(self) -> int:
-        return int(self._clock() * 1000)
+        return int(self._wall_now_ms())
+
+    def _reset_conversation_state(self) -> None:
+        """换存档、断连或重开上线会话时清空跨轮对话历史与收起上下文，避免旧场句柄串入新现场。"""
+        self._history.clear()
+        self._store.clear()
+        self._turn_counter = 0
 
     def _current_save_id(self) -> str:
         """当前存档的编号；程序还没从 mod 的 world 认出存档时是空串。"""
@@ -353,6 +382,7 @@ class Agent:
         self._session_active = True
         self._leave_requested = False
         self._leave_reason = ""
+        self._reset_conversation_state()
         self._presence.reset(())
         self._quiet = False
         self._empty_turns = 0
@@ -379,7 +409,8 @@ class Agent:
         try:
             self._goal_watch.start()
             background_tasks.append(asyncio.create_task(self._chat_loop()))
-            background_tasks.append(asyncio.create_task(self._presence_loop()))
+            if self._session_active:
+                background_tasks.append(asyncio.create_task(self._presence_loop()))
             await self._main_loop()
         finally:
             for task in background_tasks:
@@ -475,6 +506,7 @@ class Agent:
         ]
         self._tools = mod_tools + local_tool_definitions()
         await self._skills.refresh()
+        self._reset_conversation_state()
         try:
             self._opening_material = await self._build_opening_material()
         except ModUnavailable:
@@ -492,6 +524,7 @@ class Agent:
         if self._connected:
             logger.warning("与 MaiCraftMod 的连接不可用，等重新连上")
         self._connected = False
+        self._reset_conversation_state()
         self._goal_watch.forget_stream()
         # 断线可能由后台任务先发现：惊动等在原地的主循环回去重连
         self._waker.set()
@@ -549,7 +582,7 @@ class Agent:
     def _stash_wake_contents(self, chat_batch: list[ChatMessage]) -> None:
         """记下这一轮要消耗的叫醒内容（队列里的与到点的公屏批），瞬时失败后按它重叫醒。"""
         self._turn_wake_contents = self._wake_queue.take_all()
-        self._turn_wake_contents.extend(self._chat_line(m) for m in chat_batch)
+        self._turn_chat_batch = list(chat_batch)
 
     def _replay_due(self, now: float) -> bool:
         return bool(self._pending_replay) and self._replay_at_s is not None and now >= self._replay_at_s
@@ -639,12 +672,12 @@ class Agent:
     # ----- 一轮对话 -----
 
     async def _run_turn(self, source: WakeSource) -> None:
-        """跑一轮：重新读资料、带上叫醒内容和最近的公屏，循环到模型不再调工具或步数用完。"""
-        self._store.clear()
+        """跑一轮：重新读资料、接续同场历史并带上新事件与对话窗，循环到模型收口或步数用完。"""
         try:
             turn_material = await self._turn_material()
             if self._need_opening:
-                # 换存档后重建一次：旧存档的开局资料不再发给模型
+                # 换存档或断连重开时重建开局资料并清空旧历史，保证稳定前缀与现场一致
+                self._reset_conversation_state()
                 self._opening_material = await self._build_opening_material()
                 self._need_opening = False
         except ModUnavailable:
@@ -655,15 +688,20 @@ class Agent:
             # 连上后的第一轮：队列里已经攒下的内容一并带上
             wake_contents = self._wake_queue.take_all()
         self._turn_wake_contents = []
-        chat_batch = self._chat_filter.take_due()
+        stashed_chat = self._turn_chat_batch
+        self._turn_chat_batch = []
+        chat_batch = [*stashed_chat, *self._chat_filter.take_due()]
         if source != WakeSource.STARTUP and not wake_contents and not chat_batch:
             # 空唤醒，没有要给模型的内容
             return
-        messages = self._turn_messages(turn_material, wake_contents, chat_batch)
+        self._turn_counter += 1
+        compact_user, full_user = self._compose_turn_user_contents(turn_material, wake_contents, chat_batch)
+        messages = self._turn_messages(full_user)
+        turn_start_idx = len(messages) - 1
         # 这一轮交给模型的内容：瞬时失败结束时按它安排重叫醒
         self._replayable_contents = list(wake_contents) + [self._chat_line(m) for m in chat_batch]
         used_tools = await self._model_steps(messages)
-        self._store.clear()
+        self._record_turn_history(compact_user, messages[turn_start_idx + 1 :])
         self._last_turn_end_s = self._clock()
         if used_tools or (source == WakeSource.EXTERNAL and (wake_contents or chat_batch)):
             self._empty_turns = 0
@@ -683,36 +721,66 @@ class Agent:
             logger.info(f"按需模式安静空闲兜底触发下线（连续空轮 {self._empty_turns}）")
             self.stop()
 
-    def _turn_messages(
-        self, material: str, wake_contents: list[str], chat_batch: list[ChatMessage]
-    ) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    def _turn_messages(self, user_content: str) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt}]
         if self._opening_material:
             messages.append({"role": "user", "content": self._opening_material})
-        parts: list[str] = [material]
-        parts.extend(wake_contents)
-        parts.extend(self._chat_line(message) for message in chat_batch)
+        if self._history:
+            messages.extend(dict(item) for item in self._history)
+        messages.append({"role": "user", "content": user_content})
+        return messages
+
+    def _compose_turn_user_contents(
+        self, material: str, wake_contents: list[str], chat_batch: list[ChatMessage]
+    ) -> tuple[str, str]:
+        """构造给当前轮的完整输入，以及压入跨轮历史时去掉冗长快照的紧凑摘要。"""
+        chat_lines = [self._chat_line(message) for message in chat_batch]
+        parts: list[str] = [material, *wake_contents, *chat_lines]
         recent = self._recent_chat_lines(chat_batch)
         if recent:
             parts.append("最近的公屏（不一定要回应）\n" + "\n".join(recent))
-        messages.append({"role": "user", "content": "\n\n".join(part for part in parts if part)})
-        return messages
+        full_user = "\n\n".join(part for part in parts if part)
+
+        compact_events = [*wake_contents, *chat_lines]
+        compact_body = "\n".join(compact_events) if compact_events else "（例行检查）"
+        compact_user = f"[第 {self._turn_counter} 轮]\n{compact_body}"
+        return compact_user, full_user
+
+    def _record_turn_history(self, compact_user: str, tail: list[dict[str, Any]]) -> None:
+        """把本轮已收口的完整对话追加进跨轮历史，并按预算整段淘汰最旧轮次。"""
+        cutoff = None
+        for idx in range(len(tail) - 1, -1, -1):
+            msg = tail[idx]
+            if msg.get("role") == "assistant" and not msg.get("tool_calls"):
+                cutoff = idx
+                break
+        if cutoff is None:
+            return
+        self._history.append({"role": "user", "content": compact_user})
+        self._history.extend(dict(msg) for msg in tail[: cutoff + 1])
+        self._history = trim_tool_messages(
+            self._history,
+            self._store,
+            keep_recent=self._config.agent.keep_recent_results,
+        )
+        self._history = compact_history(self._history, self._config.agent.history_max_chars)
 
     @staticmethod
     def _chat_line(message: ChatMessage) -> str:
-        suffix = "（私聊）" if message.private else ""
+        suffix_parts: list[str] = []
+        if message.sender_distance is not None:
+            suffix_parts.append(f"距 {message.sender_distance:.0f}m")
+        if message.private:
+            suffix_parts.append("私聊")
+        suffix = f"（{'，'.join(suffix_parts)}）" if suffix_parts else ""
         return f"[游戏公屏] {message.sender}：{message.text}{suffix}"
 
     def _recent_chat_lines(self, batch: list[ChatMessage]) -> list[str]:
         batch_cursors = {message.cursor for message in batch}
-        lines: list[str] = []
-        for message in self._chat_filter.recent():
-            if message.cursor in batch_cursors:
-                continue
-            lines.append(self._chat_line(message))
-            if len(lines) >= RECENT_CHAT_LIMIT:
-                break
-        return lines
+        return self._chat_filter.recent_dialogue(
+            exclude_cursors=batch_cursors,
+            limit=RECENT_CHAT_LIMIT,
+        )
 
     async def _turn_material(self) -> str:
         """每轮资料：角色此刻的样子、目标清单、笔记、技能目录、长期目标、记忆背景。
@@ -795,7 +863,9 @@ class Agent:
         """
         max_steps = self._config.agent.max_steps_per_turn
         used_tools = False
-        for _ in range(max_steps):
+        for step_idx in range(max_steps):
+            if step_idx > 0:
+                self._drain_mid_turn_events(messages)
             trimmed = trim_tool_messages(messages, self._store, keep_recent=self._config.agent.keep_recent_results)
             response = await self._call_model(trimmed)
             if response is None:
@@ -816,6 +886,16 @@ class Agent:
         else:
             logger.info(f"一轮里达到了 {max_steps} 次模型调用上限，结束这一轮")
         return used_tools
+
+    def _drain_mid_turn_events(self, messages: list[dict[str, Any]]) -> None:
+        """在多步调用间隙非阻塞排空实时事件与到点聊天，避免长循环期间对新发言失聪。"""
+        new_wakes = self._wake_queue.take_all()
+        new_chats = self._chat_filter.take_due()
+        if not new_wakes and not new_chats:
+            return
+        lines = [*new_wakes, *(self._chat_line(message) for message in new_chats)]
+        self._replayable_contents.extend(lines)
+        messages.append({"role": "user", "content": "（执行期间新消息）\n" + "\n".join(lines)})
 
     async def _call_model(self, messages: list[dict[str, Any]]) -> dict[str, Any] | None:
         """调一次模型，带瞬时失败的重试；返回 None 表示这一轮就此结束。"""
@@ -887,6 +967,9 @@ class Agent:
                 content = await self._call_mod_tool(name, arguments, call_id)
         else:
             content = f"没有名为 {name} 的工具。可用工具见工具清单。"
+        if isinstance(content, str) and call_id and name != "retrieve" and self._store.handle_for(call_id) is None:
+            # 所有工具返回原文都按调用编号入库，较早步骤被收起时模型都能按需 retrieve 取回
+            self._store.keep(name, arguments, content, call_id=call_id)
         return {"role": "tool", "tool_call_id": call_id, "content": content}
 
     async def _breaker_call(self, name: str, arguments: dict[str, Any]) -> ModReply:
@@ -930,7 +1013,9 @@ class Agent:
             goal = arguments["goal"]
             parameters = goal.get("parameters")
             text = str(parameters.get("message") or "")
+            target_name = _target_player_name(goal.get("target"))
             private = bool(goal.get("target"))
+            self._chat_filter.record_self_chat(text, target=target_name)
             self._record_chat("out", text=text, private=private)
             self._maigo_report("聊天", lambda m: m.report_speech("out", "", "", text, private))
         self._after_execute(reply)
@@ -973,6 +1058,7 @@ class Agent:
                 break
             self._after_execute(reply)
             if reply.ok:
+                self._chat_filter.record_self_chat(chunk)
                 self._record_chat("out", text=chunk, private=False)
                 self._maigo_report("聊天", lambda m, chunk=chunk: m.report_speech("out", "", "", chunk, False))
             pieces.append(f"第 {index} 句：{json_text(reply.raw)}")
@@ -1024,6 +1110,8 @@ class Agent:
             arguments=arguments,
             call_id=call_id,
         )
+        if call_id and self._store.handle_for(call_id) is None:
+            self._store.keep(name, arguments, text, call_id=call_id)
         if reply.images and self._llm.is_profile_visual():
             text_part: dict[str, Any] = {"type": "text", "text": text}
             images = [{"type": "image_url", "image_url": {"url": _image_data_url(image)}} for image in reply.images]
@@ -1046,6 +1134,7 @@ class Agent:
         self._maigo_report("存档", lambda m: m.session_note_save_id(change.after.id))
         if change.switched:
             self._registry.clear_finished()
+            self._reset_conversation_state()
             self._need_opening = True
         decision = world_switched_rule(change.before, change.after)
         self._wake_queue.push_wake(decision.message)
@@ -1204,6 +1293,37 @@ class Agent:
     @staticmethod
     def _loop_time_s() -> float:
         return asyncio.get_running_loop().time()
+
+
+def _target_player_name(target: Any) -> str | None:
+    """从 chat 的 target 参数里提取私聊玩家名，不是定向玩家目标时返回 None。"""
+    if not isinstance(target, dict):
+        return None
+    for key in ("name", "player"):
+        val = target.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _build_system_prompt(config: MaicraftConfig) -> str:
+    """组装系统提示词，并把配置文件或外部人设文件里的性格与说话风格附在末尾。"""
+    pieces: list[str] = []
+    inline = str(config.agent.persona_prompt or "").strip()
+    if inline:
+        pieces.append(inline)
+    persona_file = str(config.agent.persona_file or "").strip()
+    if persona_file:
+        path = Path(persona_file)
+        if path.is_file():
+            loaded = path.read_text(encoding="utf-8").strip()
+            if loaded:
+                pieces.append(loaded)
+        else:
+            logger.warning(f"未找到人设文件 {path}，跳过人设加载")
+    if not pieces:
+        return SYSTEM_PROMPT
+    return f"{SYSTEM_PROMPT.rstrip()}\n\n## 人设与说话风格\n\n" + "\n\n".join(pieces)
 
 
 def _image_data_url(image: ModImage) -> str:

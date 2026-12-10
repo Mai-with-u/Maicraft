@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import signal
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
@@ -98,6 +99,7 @@ def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None
     llm = LLMClient(config.llm, store=store, logs_dir=Path("logs"))
     notes = Notes(Path("data") / "notes")
     recall_sources = [maigo.recall_source()] if maigo is not None else []
+    wall_now_ms = maigo.wall_now_ms if maigo is not None else (lambda: int(time.time() * 1000))
     return Agent(
         config,
         llm=llm,
@@ -108,6 +110,7 @@ def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None
         store=store,
         maigo=maigo,
         extra_recall_sources=recall_sources,
+        wall_now_ms=wall_now_ms,
     )
 
 

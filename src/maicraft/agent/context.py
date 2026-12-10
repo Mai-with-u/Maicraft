@@ -5,10 +5,11 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["ContextStore", "KeptResult", "shorten_tool_result", "trim_tool_messages"]
+__all__ = ["ContextStore", "KeptResult", "compact_history", "shorten_tool_result", "trim_tool_messages"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,8 +112,61 @@ def trim_tool_messages(
         handle = store.handle_for(call_id) if call_id else None
         kept = store.get(handle) if handle else None
         if handle and kept:
-            content = f'[较早的结果已收起：{kept.tool_name}，要原文用 retrieve("{handle}") 取回]'
+            arg_summary = _summarize_arguments(kept.arguments)
+            label = f"{kept.tool_name}({arg_summary})" if arg_summary else kept.tool_name
+            content = f'[较早的结果已收起：{label}，要原文用 retrieve("{handle}") 取回]'
         else:
             content = "[较早的结果已收起]"
         result.append(dict(msg, content=content))
     return result
+
+
+def _summarize_arguments(arguments: dict[str, Any], *, max_chars: int = 60) -> str:
+    """把工具调用参数压成一行简短摘要，便于模型从收起占位里认出当时查了什么。"""
+    if not arguments:
+        return ""
+    parts: list[str] = []
+    for key, value in arguments.items():
+        if isinstance(value, str):
+            text = " ".join(value.split())
+            rendered = f"{text[:23]}…" if len(text) > 24 else text
+        elif isinstance(value, (int, float, bool)) or value is None:
+            rendered = str(value)
+        else:
+            dumped = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            rendered = f"{dumped[:23]}…" if len(dumped) > 24 else dumped
+        parts.append(f"{key}={rendered}")
+    summary = ", ".join(parts)
+    if len(summary) > max_chars:
+        return f"{summary[: max_chars - 1]}…"
+    return summary
+
+
+def _message_chars(message: dict[str, Any]) -> int:
+    total = len(str(message.get("content") or ""))
+    if "tool_calls" in message and message["tool_calls"] is not None:
+        total += len(json.dumps(message["tool_calls"], ensure_ascii=False))
+    return total
+
+
+def compact_history(history: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    """按整轮 user 边界淘汰最旧的对话历史，避免拆分 assistant(tool_calls) 与其 tool 回复的配对。"""
+    if max_chars <= 0:
+        return []
+    working = [dict(message) for message in history]
+    # 先丢掉开头可能残留的孤立非 user 消息，确保每段都从一次 user 输入起头
+    first_user = next((i for i, msg in enumerate(working) if msg.get("role") == "user"), None)
+    if first_user is None:
+        return []
+    if first_user > 0:
+        working = working[first_user:]
+    total = sum(_message_chars(msg) for msg in working)
+    while working and total > max_chars:
+        next_user = next((i for i in range(1, len(working)) if working[i].get("role") == "user"), None)
+        if next_user is None:
+            # 仅剩一轮仍超预算时直接清空，避免单轮超长拖垮下轮上下文窗口
+            return []
+        dropped = working[:next_user]
+        working = working[next_user:]
+        total -= sum(_message_chars(msg) for msg in dropped)
+    return working

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from maicraft.agent.context import ContextStore, shorten_tool_result, trim_tool_messages
+from maicraft.agent.context import ContextStore, compact_history, shorten_tool_result, trim_tool_messages
 
 
 def test_store_keep_and_get() -> None:
@@ -112,3 +112,38 @@ def test_trim_keep_recent_covers_all() -> None:
     ]
     trimmed = trim_tool_messages(messages, store, keep_recent=5)
     assert [m["content"] for m in trimmed] == ["结果一", "结果二"]
+
+
+def test_trim_includes_argument_summary_when_present() -> None:
+    store = ContextStore()
+    store.keep("observe", {"what": "scene"}, "旧场景", call_id="c1")
+    store.keep("lookup", {"topic": "recipe", "id": "minecraft:iron_pickaxe"}, "旧配方", call_id="c2")
+    messages = [
+        _message("tool", "旧场景", tool_call_id="c1"),
+        _message("tool", "旧配方", tool_call_id="c2"),
+        _message("tool", "新结果", tool_call_id="c3"),
+    ]
+    trimmed = trim_tool_messages(messages, store, keep_recent=1)
+    assert trimmed[0]["content"] == '[较早的结果已收起：observe(what=scene)，要原文用 retrieve("r1") 取回]'
+    assert trimmed[1]["content"] == (
+        '[较早的结果已收起：lookup(topic=recipe, id=minecraft:iron_pickaxe)，要原文用 retrieve("r2") 取回]'
+    )
+    assert trimmed[2]["content"] == "新结果"
+
+
+def test_compact_history_drops_whole_user_turns_without_splitting_tool_pairs() -> None:
+    turn1 = [
+        _message("user", "第一轮问题"),
+        _message("assistant", None, tool_calls=[{"id": "c1", "function": {"name": "observe"}}]),
+        _message("tool", "结果" * 20, tool_call_id="c1"),
+        _message("assistant", "第一轮答复"),
+    ]
+    turn2 = [
+        _message("user", "第二轮"),
+        _message("assistant", "第二轮答复"),
+    ]
+    turn2_chars = sum(len(str(m.get("content") or "")) for m in turn2)
+    compacted = compact_history(turn1 + turn2, max_chars=turn2_chars + 2)
+    assert compacted == turn2
+    assert all(m.get("role") != "tool" for m in compacted)
+    assert compact_history(turn2, max_chars=2) == []
