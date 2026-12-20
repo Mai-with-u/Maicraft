@@ -958,7 +958,7 @@ class Agent:
             # 本地工具在这里拦截执行，不会落进下面的 mod 转发分支
             content: Any = await self._local_tools.call(name, arguments)
         elif name in TOOLS_FOR_MODEL:
-            refusal = self._breaker.guard(name)
+            refusal = self._breaker.guard(self._breaker_key(name, arguments), label=name)
             if refusal is not None:
                 # 熔断中的工具直接快速拒绝，不再发往 mod
                 logger.warning(f"工具 {name} 熔断中：这次调用直接拒绝，未发往 mod")
@@ -972,14 +972,30 @@ class Agent:
             self._store.keep(name, arguments, content, call_id=call_id)
         return {"role": "tool", "tool_call_id": call_id, "content": content}
 
+    def _breaker_key(self, name: str, arguments: dict[str, Any]) -> str:
+        """熔断记账键：execute 是一个工具，里面 goal.ability 才区分行为，表达类能力单独计数。
+
+        说话（chat）与肢体动作（body_language）失败不该冻结走路等其他行为，能力名带命名空间
+        前缀（如 maicraft:chat）时取冒号后的部分再认；其余工具按工具名本身记账。
+        """
+        if name != EXECUTE:
+            return name
+        goal = arguments.get("goal")
+        ability = str(goal.get("ability") or "") if isinstance(goal, dict) else ""
+        kind = ability.rsplit(":", 1)[-1]
+        if kind in ("chat", "body_language"):
+            return f"{EXECUTE}:{kind}"
+        return name
+
     async def _breaker_call(self, name: str, arguments: dict[str, Any]) -> ModReply:
         """经熔断记账的一次 mod 工具调用：回复与抛出的连接异常都按失败口径记账。"""
+        key = self._breaker_key(name, arguments)
         try:
             reply = await self._call(name, arguments)
         except ModUnavailable:
-            self._breaker.record(name, None)
+            self._breaker.record(key, None)
             raise
-        self._breaker.record(name, reply)
+        self._breaker.record(key, reply)
         return reply
 
     async def _call_mod_tool(self, name: str, arguments: dict[str, Any], call_id: str) -> Any:

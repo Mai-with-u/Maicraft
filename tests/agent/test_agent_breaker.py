@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from maicraft.agent.mod_protocol import LOOKUP, reply_of
-from maicraft.agent.tool_breaker import refusal_text
 from maicraft.mod_client import ModUnavailable
 from tests.fakes import FakeMod, ManualClock, error_envelope, llm_text, llm_tool_call, tool_result
 
@@ -43,6 +42,13 @@ def make_harness(tmp_path: Path, fail_ids: set[str]) -> tuple[Harness, list[int]
 
     harness = Harness(tmp_path, mod=mod, call=call)
     return harness, forwarded, flags
+
+
+def assert_refusal(content: str) -> None:
+    """断言一段工具回执是熔断拒绝文案：只认关键词，不锁全文，文案措辞改动不牵连测试。"""
+    assert "停用" in content
+    assert "最近一次失败" in content
+    assert "还剩" in content
 
 
 def step_lookup(call_id: str) -> dict[str, Any]:
@@ -82,7 +88,7 @@ async def test_three_failures_trip_and_fourth_call_is_refused(tmp_path: Path) ->
         await wait_llm(harness, 5)
         # c1、c2、c3 真实转发并失败，紧接着（冷却期内）的 c4 被快速拒绝
         assert len(forwarded) == 3
-        assert last_tool_message(harness.llm.calls, 4) == refusal_text("lookup")
+        assert_refusal(last_tool_message(harness.llm.calls, 4))
     finally:
         await harness.stop()
 
@@ -131,7 +137,7 @@ async def test_cooldown_refuses_then_expired_probe_success_recovers(tmp_path: Pa
         # 三次失败后熔断，冷却期内的 c4 被拒绝
         await wait_llm(harness, 5)
         assert len(forwarded) == 3
-        assert last_tool_message(harness.llm.calls, 4) == refusal_text("lookup")
+        assert_refusal(last_tool_message(harness.llm.calls, 4))
         # 推过 600 秒冷却：放行探测并成功，熔断关闭（全程没有重连，状态不是被清零的）
         harness.llm.steps.append(step_lookup("c5"))
         harness.llm.steps.append(llm_text())
@@ -155,7 +161,7 @@ async def test_cooldown_expired_failing_probe_retrips(tmp_path: Path) -> None:
         # 冷却期内的 c4 被拒绝
         await wait_llm(harness, 5)
         assert len(forwarded) == 3
-        assert last_tool_message(harness.llm.calls, 4) == refusal_text("lookup")
+        assert_refusal(last_tool_message(harness.llm.calls, 4))
         # 推过冷却期：放行 c5 探测仍失败，重新熔断，c6 继续被拒绝
         harness.llm.steps.append(step_lookup("c5"))
         harness.llm.steps.append(step_lookup("c6"))
@@ -163,7 +169,7 @@ async def test_cooldown_expired_failing_probe_retrips(tmp_path: Path) -> None:
         harness.clock.advance(600)
         await wake(harness, 7)
         assert len(forwarded) == 4
-        assert last_tool_message(harness.llm.calls, 7) == refusal_text("lookup")
+        assert_refusal(last_tool_message(harness.llm.calls, 7))
     finally:
         await harness.stop()
 
