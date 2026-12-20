@@ -175,8 +175,17 @@ class Agent:
             now_ms=self._now_ms,
             resolve_remote_commitment=resolve_remote_cb if callable(resolve_remote_cb) else None,
         )
+        # 群聊转达是联动部署才有的可选能力：单独部署（maigo 为 None 或旧版无此方法）时工具自动退化为提示语
+        relay_remote_cb = getattr(maigo, "relay_to_group", None)
         self._local_tools = LocalTools(
-            notes, self._skills, self._store, recall, memory_writer, on_leave_game=self._on_leave_game
+            notes,
+            self._skills,
+            self._store,
+            recall,
+            memory_writer,
+            on_leave_game=self._on_leave_game,
+            on_relay_to_group=relay_remote_cb if callable(relay_remote_cb) else None,
+            now_ms=self._now_ms,
         )
         self._wake_queue = WakeQueue()
         self._registry = GoalRegistry()

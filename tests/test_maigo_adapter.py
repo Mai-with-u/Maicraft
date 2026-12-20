@@ -578,3 +578,41 @@ async def test_resolve_promise_returns_bool_on_http_and_error(tmp_path: Path) ->
 
     http.send_error = OSError("连接超时")
     assert await adapter.resolve_promise(100, status="closed", note="网络断了") is False
+
+
+async def test_relay_to_group_posts_note_signal_when_checked_in(tmp_path: Path) -> None:
+    adapter, _wall, http = make_adapter(tmp_path)
+    http.reply("POST", "/api/v1/sessions/checkout", 200, checkout_reply("co-9"))
+    await adapter.session_begin()
+    http.reply("POST", "/api/v1/sessions/co-9/signals", 200, json.dumps({"ok": True}))
+
+    content = "我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"
+    assert await adapter.relay_to_group(content) is True
+    body = request_bodies(http, "POST", "/api/v1/sessions/co-9/signals")[0]
+    assert body["direction"] == "from_live"
+    assert body["kind"] == "note"
+    assert body["source_branch"] == "maicraft"
+    assert body["visibility"] == "group"
+    assert body["reply_back"] is False
+    assert body["fallback_to_promise"] is False
+    assert "电解分离器" in body["content"]
+    assert body["idempotency_key"] == idempotency_key("relay", content)
+
+
+async def test_relay_to_group_requires_active_session(tmp_path: Path) -> None:
+    adapter, _wall, http = make_adapter(tmp_path)
+    # 未签出时不发任何请求，直接返回 False
+    assert await adapter.relay_to_group("还没上线呢") is False
+    assert request_bodies(http, "POST", "/api/v1/sessions/checkout") == []
+
+
+async def test_relay_to_group_failure_paths(tmp_path: Path) -> None:
+    adapter, _wall, http = make_adapter(tmp_path)
+    http.reply("POST", "/api/v1/sessions/checkout", 200, checkout_reply("co-1"))
+    await adapter.session_begin()
+
+    http.reply("POST", "/api/v1/sessions/co-1/signals", 500, "boom")
+    assert await adapter.relay_to_group("帮我一下") is False
+
+    http.send_error = OSError("连接超时")
+    assert await adapter.relay_to_group("再试一次") is False

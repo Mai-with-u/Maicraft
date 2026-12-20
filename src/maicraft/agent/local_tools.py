@@ -1,4 +1,4 @@
-"""程序自己加给模型的本地工具：笔记、读技能、取回收起的结果、查记忆、主动下线与四个记忆写入。
+"""程序自己加给模型的本地工具：笔记、读技能、取回收起的结果、查记忆、主动下线、群聊转达与四个记忆写入。
 
 它们不走 mod，直接读程序自己的状态；工具定义用 OpenAI 的 function 格式，
 和 mod 的四个工具放在一起交给模型。调用结果一律返回给模型看的文字，不抛异常。
@@ -18,7 +18,10 @@ from .skills import SkillCatalog
 
 __all__ = ["LOCAL_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
 
-LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", "leave_game", *MEMORY_TOOL_NAMES)
+# 两次群聊转达之间的最小间隔：转达是低频捎话，防止模型拿来刷屏
+_RELAY_COOLDOWN_MS = 30 * 60_000
+
+LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", "leave_game", "relay_to_group", *MEMORY_TOOL_NAMES)
 
 
 def local_tool_definitions() -> list[dict[str, Any]]:
@@ -111,6 +114,28 @@ def local_tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "relay_to_group",
+                "description": (
+                    "把一句话转交到 QQ 群聊，群里的朋友们看得见（你在游戏里的公屏发言他们也能看到，这个工具是给"
+                    "不在线时也能捎话用的）。只在这些时刻用：卡在物理上需要别人搭手的地方（够不着、被墙挡、要许可）、"
+                    "做出值得说的重要成果、群里朋友问起游戏里的进展。一次只说一句话，求助时说清卡点与坐标；"
+                    "这是捎话通道不是聊天窗口，短时间不要连着发。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {
+                            "type": "string",
+                            "description": "要转达的那句话，说清事由；求助时带上位置坐标和你试过的办法",
+                        },
+                    },
+                    "required": ["content"],
+                },
+            },
+        },
         *memory_tool_definitions(),
     ]
 
@@ -127,6 +152,8 @@ class LocalTools:
         memory: MemoryTools,
         *,
         on_leave_game: Callable[[str, str], Awaitable[str]] | None = None,
+        on_relay_to_group: Callable[[str], Awaitable[bool]] | None = None,
+        now_ms: Callable[[], int] | None = None,
     ) -> None:
         self._notes = notes
         self._skills = skills
@@ -134,6 +161,9 @@ class LocalTools:
         self._recall = recall
         self._memory = memory
         self._on_leave_game = on_leave_game
+        self._on_relay_to_group = on_relay_to_group
+        self._now_ms = now_ms
+        self._last_relay_ms = 0
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
         if name in MEMORY_TOOL_NAMES:
@@ -148,6 +178,8 @@ class LocalTools:
             return await self._recall.run(arguments)
         if name == "leave_game":
             return await self._leave_game_tool(arguments)
+        if name == "relay_to_group":
+            return await self._relay_to_group_tool(arguments)
         return f"没有名为 {name} 的本地工具。"
 
     async def _leave_game_tool(self, arguments: dict[str, Any]) -> str:
@@ -156,6 +188,25 @@ class LocalTools:
         reason = str(arguments.get("reason") or "").strip() or "主动下线休息"
         farewell = str(arguments.get("farewell") or "").strip()
         return await self._on_leave_game(reason, farewell)
+
+    async def _relay_to_group_tool(self, arguments: dict[str, Any]) -> str:
+        if self._on_relay_to_group is None:
+            return "当前运行模式没有接通群聊转达，直接在游戏公屏说话就好。"
+        content = str(arguments.get("content") or "").strip()
+        if not content:
+            return "转达内容是空的：把想说的那句话写进 content 再调一次。"
+        now_ms = int(self._now_ms()) if self._now_ms is not None else 0
+        if now_ms and self._last_relay_ms and now_ms - self._last_relay_ms < _RELAY_COOLDOWN_MS:
+            wait_min = (_RELAY_COOLDOWN_MS - (now_ms - self._last_relay_ms)) // 60_000 + 1
+            return (
+                f"刚转达过一句话，群里还没消化，先等约 {wait_min} 分钟再转达；"
+                "急事就直接在游戏公屏再说一遍。"
+            )
+        delivered = await self._on_relay_to_group(content)
+        if delivered:
+            self._last_relay_ms = now_ms
+            return "已把这句话转达到群里，群里的朋友们看到后可能会回应，也可能要等一会儿。"
+        return "这次没能转达到群里（MaiGO 没连上或当前没有进行中的场次），先在游戏公屏说话，稍后再试。"
 
     def _notes_tool(self, arguments: dict[str, Any]) -> str:
         notebook = arguments.get("notebook")

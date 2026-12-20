@@ -334,6 +334,35 @@ class MaigoAdapter:
         logger.warning(f"MaiGO 约定结案返回异常状态码（#{anchor_id}）：HTTP {http_status}")
         return False
 
+    async def relay_to_group(self, content: str) -> bool:
+        """把一句话作为便条信令交给 MaiGO 转发 QQ 端发进群聊；成功返回 True，失败仅记日志不拖垮主循环。
+
+        信令必须挂在进行中的场次上：未签出（或令牌被停用）时直接返回 False，由调用方提示模型改走游戏公屏。
+        """
+        if not self._checkout_id or self._blocked:
+            logger.warning("MaiGO 群聊转达跳过：当前没有进行中的场次")
+            return False
+        text = content.strip()[:1000]
+        body = {
+            "direction": "from_live",
+            "kind": "note",
+            "source_branch": self._config.branch_id,
+            "visibility": self._config.visibility,
+            "content": text,
+            "reply_back": False,
+            "fallback_to_promise": False,
+            "idempotency_key": idempotency_key("relay", text),
+        }
+        try:
+            http_status, _reply = await self._client.send_signal(self._checkout_id, body)
+        except MaigoUnavailable as exc:
+            logger.warning(f"MaiGO 群聊转达失败：{exc}")
+            return False
+        if 200 <= http_status < 300:
+            return True
+        logger.warning(f"MaiGO 群聊转达返回异常状态码：HTTP {http_status}")
+        return False
+
     async def poll_pending_commands_once(self) -> int:
         """主动补拉一次发往本分支的待执行指令并去重入队，返回本次新入队条数。"""
         if self._blocked:

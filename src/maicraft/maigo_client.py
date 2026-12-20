@@ -95,6 +95,10 @@ class MaigoClient:
         body = {"status": status, "note": note[:400], "branch_id": branch_id[:64]}
         return await self._request("POST", f"/api/v1/promises/{anchor_id}/resolve", body)
 
+    async def send_signal(self, checkout_id: str, body: dict[str, Any]) -> tuple[int, Any]:
+        """向指定场次投递一条实时信令（POST /api/v1/sessions/{checkout_id}/signals）。"""
+        return await self._request("POST", f"/api/v1/sessions/{checkout_id}/signals", body)
+
     async def iter_notifications(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """订阅 MaiGO 实时通知 SSE 流，按条产出 ``(event_name, json_dict)``。
 

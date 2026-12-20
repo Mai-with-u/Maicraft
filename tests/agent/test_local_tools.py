@@ -123,3 +123,61 @@ async def test_leave_game_invokes_callback_with_reason_and_farewell(tmp_path: Pa
     # 未接线回调时给出可读提示，不抛异常
     disabled = _tools(tmp_path)
     assert "不支持主动下线" in await disabled.call("leave_game", {"reason": "累了"})
+
+
+async def test_relay_to_group_invokes_callback_then_cooldown(tmp_path: Path) -> None:
+    calls: list[str] = []
+    now = {"ms": 1_000_000_000_000}
+
+    async def on_relay(content: str) -> bool:
+        calls.append(content)
+        return True
+
+    notes = Notes(tmp_path / "notes")
+    tools = LocalTools(
+        notes,
+        SkillCatalog(FakeModEndpoint(FakeMod())),
+        ContextStore(),
+        RecallSearch([LocalRecallSource(None)], now_ms=lambda: 1_000_000_000_000),
+        MemoryTools(None, get_save_id=lambda: "", now_ms=lambda: 1_000_000_000_000),
+        on_relay_to_group=on_relay,
+        now_ms=lambda: now["ms"],
+    )
+    reply = await tools.call("relay_to_group", {"content": "我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"})
+    assert "已把这句话转达到群里" in reply
+    assert calls == ["我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"]
+
+    # 冷却期内再调被挡，回调不再触发
+    reply = await tools.call("relay_to_group", {"content": "再发一句"})
+    assert "先等约" in reply
+    assert len(calls) == 1
+
+    # 冷却期过后恢复可用
+    now["ms"] += 31 * 60_000
+    assert "已把这句话转达到群里" in await tools.call("relay_to_group", {"content": "全自动烧烤机完工了"})
+    assert len(calls) == 2
+
+
+async def test_relay_to_group_failure_and_empty_content(tmp_path: Path) -> None:
+    async def on_relay(content: str) -> bool:
+        return False
+
+    notes = Notes(tmp_path / "notes")
+    tools = LocalTools(
+        notes,
+        SkillCatalog(FakeModEndpoint(FakeMod())),
+        ContextStore(),
+        RecallSearch([LocalRecallSource(None)], now_ms=lambda: 1_000_000_000_000),
+        MemoryTools(None, get_save_id=lambda: "", now_ms=lambda: 1_000_000_000_000),
+        on_relay_to_group=on_relay,
+        now_ms=lambda: 1_000_000_000_000,
+    )
+    # 转达失败给可读提示，让模型改走公屏
+    assert "没能转达到群里" in await tools.call("relay_to_group", {"content": "帮我一下"})
+    # 空内容直接拒
+    assert "content" in await tools.call("relay_to_group", {"content": "  "})
+
+
+async def test_relay_to_group_without_callback_explains(tmp_path: Path) -> None:
+    tools = _tools(tmp_path)
+    assert "没有接通群聊转达" in await tools.call("relay_to_group", {"content": "在吗"})
