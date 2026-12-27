@@ -23,7 +23,9 @@ src/maicraft/
 ├── mod_client.py            # 连接 MaiCraftMod 内嵌的 MCP 端点：握手、会话、超时、断线后重连
 ├── control_client.py        # 连接 mod 的 /control 控制接口：查状态、请求唤醒与休眠，错误按可处置的情形分型
 ├── guardrail.py             # mod 安全护栏里作息时段的读取与下一个唤醒时刻的计算
-├── supervisor.py            # 生命周期主循环：待命/在线—有人在/在线—没人在三态切换、作息唤醒、被顶接续、退出下线
+├── agent_session.py         # 两种模式共用的在线会话：开关 agent 主循环、记录会话起止、签出签入 MaiGO 场次
+├── client_supervisor.py     # 直播客户端模式的生命周期主循环：角色进世界就开始玩，离开世界就停下等
+├── supervisor.py            # 服务端模式的生命周期主循环：待命/在线—有人在/在线—没人在三态切换、作息唤醒、被顶接续、退出下线
 ├── agent/                   # 与 mod 打交道的协议层、状态层与事件跟踪
 │   ├── agent.py             # 主循环：读 mod 的事件，有必要时叫醒模型跑一轮，没事就挂着等
 │   ├── mod_protocol.py      # mod 五个工具的注册名、统一回复格式与目标运行状态，只在这里解读一次
@@ -43,7 +45,7 @@ src/maicraft/
 │   ├── world_identity.py    # 从 mod 报的 world 认出当前 Minecraft 存档，判定"换了存档"
 │   ├── mod_facts.py         # 解析目标结果里的连锁挖矿统计与取材留坑回填事实
 │   ├── recall.py            # 查记忆工具 recall：按关键词、玩家、时间窗搜本地库的活动记录与记忆，可注入结果来源
-│   └── prompts/system.md    # 给模型看的系统提示词
+│   └── prompts/             # 给模型看的提示词：system.md 是系统提示词，client_mode.md 是直播客户端模式的补充
 ├── llm/                     # 大模型调用的统一通道：三层配置（连接/模型/用途档）与故障切换
 │   ├── __init__.py          # LLMClient 薄接缝：agent 主循环等调用点用 OpenAI 线协议 dict 进出
 │   ├── engine.py            # 调用引擎：按用途档的选型策略（原序/均衡/随机）定尝试顺序、单模型内重试、故障切换、慢调用告警

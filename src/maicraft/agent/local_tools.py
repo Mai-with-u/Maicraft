@@ -24,9 +24,9 @@ _RELAY_COOLDOWN_MS = 30 * 60_000
 LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", "leave_game", "relay_to_group", *MEMORY_TOOL_NAMES)
 
 
-def local_tool_definitions() -> list[dict[str, Any]]:
-    """全部本地工具的 OpenAI 工具格式定义。"""
-    return [
+def local_tool_definitions(*, can_leave_game: bool = True) -> list[dict[str, Any]]:
+    """本地工具的 OpenAI 工具格式定义；``can_leave_game`` 为假时不给主动下线工具。"""
+    definitions = [
         {
             "type": "function",
             "function": {
@@ -138,6 +138,9 @@ def local_tool_definitions() -> list[dict[str, Any]]:
         },
         *memory_tool_definitions(),
     ]
+    if can_leave_game:
+        return definitions
+    return [item for item in definitions if item["function"]["name"] != "leave_game"]
 
 
 class LocalTools:

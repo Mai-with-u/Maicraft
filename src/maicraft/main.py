@@ -32,8 +32,9 @@ from maicraft.agent.mod_protocol import (
 from maicraft.agent.notes import Notes
 from maicraft.agent.skills import SkillCatalog
 from maicraft.agent_session import LifecycleState
+from maicraft.client_supervisor import ClientSupervisor
 from maicraft.config import ConfigValidationError, MaicraftConfig, load_config
-from maicraft.control_client import ControlClient, control_base_url
+from maicraft.control_client import ControlClient, ControlRejected, control_base_url
 from maicraft.instance_lock import InstanceAlreadyRunningError, SingleInstanceLock
 from maicraft.llm import LLMClient
 from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
@@ -124,6 +125,21 @@ def build_agent(config: MaicraftConfig, mod: ModClient, store: LocalStore | None
         extra_recall_sources=recall_sources,
         wall_now_ms=wall_now_ms,
     )
+
+
+def build_supervisor(
+    config: MaicraftConfig,
+    mod: ModClient,
+    control: ControlClient,
+    agent: Agent,
+    store: LocalStore | None,
+    maigo: MaigoAdapter | None,
+) -> Supervisor | ClientSupervisor:
+    """按 ``[mod].mode`` 选生命周期主循环：服务端角色按作息上下线，客户端角色跟着真人进出世界。"""
+    if config.mod.mode == "client":
+        # 客户端由真人开关，不听跨端的上线、下线指令
+        return ClientSupervisor(call=build_call(mod), agent=agent, store=store, maigo=maigo)
+    return Supervisor(config, control=control, agent=agent, store=store, maigo=maigo, commands=maigo)
 
 
 async def check_mod(mod: ModClient) -> str:
@@ -255,7 +271,7 @@ def write_shutdown_log(logs_dir: Path, *, reason: str, state: str, duration_ms: 
 def _run_resident_locked(config: MaicraftConfig, *, wall_now: Callable[[], dt.datetime] | None = None) -> int:
     """持有单实例锁后的常驻运行主体。``wall_now`` 回带时区的现在时刻（停机日志用），测试里注入。"""
     now = wall_now if wall_now is not None else (lambda: dt.datetime.now().astimezone())
-    supervisor: Supervisor | None = None
+    supervisor: Supervisor | ClientSupervisor | None = None
     shutdown_reason = "其他"
     shutdown_started_ms = int(now().timestamp() * 1000)
 
@@ -274,7 +290,7 @@ def _run_resident_locked(config: MaicraftConfig, *, wall_now: Callable[[], dt.da
         if maigo is not None:
             await maigo.start()
         agent = build_agent(config, mod, store, maigo)
-        supervisor = Supervisor(config, control=control, agent=agent, store=store, maigo=maigo, commands=maigo)
+        supervisor = build_supervisor(config, mod, control, agent, store, maigo)
         runner = asyncio.create_task(supervisor.run())
         _install_stop_handler(runner, lambda: mark_stop("SIGTERM"))
         try:
@@ -301,6 +317,18 @@ def _run_resident_locked(config: MaicraftConfig, *, wall_now: Callable[[], dt.da
     except KeyboardInterrupt:
         mark_stop("SIGINT")
         exit_code = INTERRUPT_EXIT_CODE
+    except ControlRejected as exc:
+        if exc.status_code != 404:
+            raise
+        # 控制接口整个不存在：连到的是游戏客户端的端点，服务端模式在它上面跑不了
+        mark_stop("配置错误")
+        print(
+            f"{config.mod.url} 没有服务端控制接口，多半是游戏客户端的端点。"
+            '要操作本机客户端里的角色，把 config.toml 的 [mod].mode 改成 "client"；'
+            "要操作服务端角色，把 [mod].url 改成服务端的端点（端口默认 8767）。",
+            file=sys.stderr,
+        )
+        exit_code = 1
     finally:
         # 退出路径统一写停机日志；supervisor 还没组装出来时按待命态记
         write_shutdown_log(

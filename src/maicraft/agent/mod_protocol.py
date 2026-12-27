@@ -35,6 +35,8 @@ FINISHED = "finished"
 
 # 没拿到 mod 的回复（连不上、超时、读不懂）时的错误码。
 NO_REPLY = "no_reply"
+# mod 回复了，但角色不在世界里（客户端停在主菜单、正在连服务器，或服务端角色离线）时的错误码。
+NOT_IN_WORLD = "not_in_world"
 
 McpCall = Callable[[str, dict[str, Any]], Awaitable["ModReply"]]
 
@@ -201,6 +203,7 @@ __all__ = [
     "McpCall",
     "ModImage",
     "ModReply",
+    "NOT_IN_WORLD",
     "NO_REPLY",
     "OBSERVE",
     "PAUSED",
