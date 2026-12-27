@@ -198,10 +198,7 @@ class LocalTools:
         now_ms = int(self._now_ms()) if self._now_ms is not None else 0
         if now_ms and self._last_relay_ms and now_ms - self._last_relay_ms < _RELAY_COOLDOWN_MS:
             wait_min = (_RELAY_COOLDOWN_MS - (now_ms - self._last_relay_ms)) // 60_000 + 1
-            return (
-                f"刚转达过一句话，群里还没消化，先等约 {wait_min} 分钟再转达；"
-                "急事就直接在游戏公屏再说一遍。"
-            )
+            return f"刚转达过一句话，群里还没消化，先等约 {wait_min} 分钟再转达；急事就直接在游戏公屏再说一遍。"
         delivered = await self._on_relay_to_group(content)
         if delivered:
             self._last_relay_ms = now_ms

@@ -143,7 +143,9 @@ async def test_relay_to_group_invokes_callback_then_cooldown(tmp_path: Path) -> 
         on_relay_to_group=on_relay,
         now_ms=lambda: now["ms"],
     )
-    reply = await tools.call("relay_to_group", {"content": "我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"})
+    reply = await tools.call(
+        "relay_to_group", {"content": "我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"}
+    )
     assert "已把这句话转达到群里" in reply
     assert calls == ["我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"]
 
