@@ -588,6 +588,20 @@ async def test_no_idle_wake_while_goal_tracked(tmp_path: Path) -> None:
         await harness.stop()
 
 
+async def test_first_turn_after_restart_already_has_the_saved_notes(tmp_path: Path) -> None:
+    saved = Notes(tmp_path / "notes")
+    saved.use_world("aaaaaaaa-1111")
+    saved.set_long_term_goal("在海边建一座灯塔")
+    harness = Harness(tmp_path)
+    harness.mod.enter_world("aaaaaaaa-1111")
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        assert "在海边建一座灯塔" in user_text(harness.llm.calls[0])
+    finally:
+        await harness.stop()
+
+
 async def test_long_term_goal_from_people_is_marked_and_own_goal_reaches_next_turn(tmp_path: Path) -> None:
     harness = Harness(tmp_path, config=make_config(long_term_goal="把村子修好"))
     harness.llm.steps.append(llm_tool_call("notes", {"long_term_goal": "在海边建一座灯塔"}, "call-notes"))
@@ -597,6 +611,8 @@ async def test_long_term_goal_from_people_is_marked_and_own_goal_reaches_next_tu
         await until(lambda: harness.llm.call_count >= 2)
         await pump()
         assert "### 长期目标（人定的，优先）\n把村子修好" in user_text(harness.llm.calls[0])
+        # 系统提示词按这个小节标题告诉模型有没有人定的目标
+        assert "「长期目标（人定的，优先）」" in str(harness.llm.calls[0][0]["content"])
         assert "在海边建一座灯塔" not in user_text(harness.llm.calls[0])
         chat_message(harness.mod, "小林", "在吗", private=True)
         harness.clock.advance(5)

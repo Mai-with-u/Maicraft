@@ -11,7 +11,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
@@ -489,10 +489,15 @@ class Agent:
         return reply
 
     def _absorb_self_reply(self, reply: ModReply) -> None:
-        """读自己时顺手认下角色在游戏里的名字：公屏点名按它判定。"""
+        """读自己时顺手认下角色在游戏里的名字（公屏点名按它判定）和所在的存档。
+
+        事件页也会报存档，但第一页往往来得比第一轮晚；笔记那时还是空的，模型会以为没有长期目标而另定一个。
+        """
         name = str(reply.data.get("name") or "").strip()
         if name:
             self._chat_filter.add_names([name])
+        if "world" in reply.data:
+            self._absorb_world(reply.data)
 
     async def _prepare_connection(self) -> None:
         """连上后取工具定义、刷新技能目录、重建开局资料。中途断开就留给下一次连接重试。"""
@@ -1151,8 +1156,12 @@ class Agent:
     # ----- 后台回调（由 GoalWatch 的任务调用）-----
 
     async def _on_page(self, page: EventsPage) -> None:
-        """每一页事件：喂给存档识别；认出存档时按存档分笔记，换了存档就重建开局资料。"""
-        change = self._world.absorb(page.world_fields)
+        """每一页事件：喂给存档识别。"""
+        self._absorb_world(page.world_fields)
+
+    def _absorb_world(self, fields: Mapping[str, Any]) -> None:
+        """认出存档时按存档分笔记，换了存档就重建开局资料。"""
+        change = self._world.absorb(fields)
         if change is None:
             return
         self._notes.use_world(change.after.id)
