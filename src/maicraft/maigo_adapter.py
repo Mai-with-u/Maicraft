@@ -7,7 +7,8 @@
   每 ``heartbeat_seconds`` 秒心跳带上当前存档编号，下线签入（``session_end``）。
   签出失败时本会话不带 MaiGO 继续，只记日志。
 - 上报：与本地落库同源，在落库点顺带调 ``report_*`` 方法；每条经历事件先写进待发
-  队列文件，后台任务按次序发送，失败按状态码分类（见 :mod:`maicraft.maigo_pending`）。
+  队列文件，后台任务按次序发送，失败的处置由客户端包的待发队列
+  决定：被拒收的丢弃，令牌有问题或 MaiGO 不可用时停下保留。
   幂等键是 ``"{kind}:{内容哈希}"``，同一件事重放不会在 MaiGO 里重复入库。
 - 背景：:class:`MaigoContextSource` 每轮拉 MaiGO 的上下文视图（会把留言标已读，
   这是既定接受的语义）；:class:`MaigoMemoryService` 把它叠在本地记忆背景之后。
@@ -26,13 +27,14 @@ import uuid as uuid_module
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
+
+from maigo_client import HttpMaiGOClient, MaiGOAuthError, MaiGOError, PendingItem, PendingKind, PendingQueue
 
 from maicraft.agent.memory_service import MemoryContext, MemoryService
 from maicraft.agent.recall import RecallHit
 from maicraft.config import MaigoConfig
-from maicraft.maigo_client import MaigoClient, MaigoUnavailable
-from maicraft.maigo_pending import ITEM_CHECKIN, ITEM_EVENT, MaigoPendingQueue, PendingItem
 from maicraft.utils.logger import get_logger
 
 logger = get_logger("Maigo")
@@ -48,6 +50,8 @@ COMMAND_POLL_CONNECTED_S = 60.0
 _SEEN_COMMANDS_MAX = 256
 # verbatim 与 summary 的字符上限（MaiGO 契约里两者都是 4000）
 _TEXT_MAX_CHARS = 4000
+# 约定结案说明的字符上限（MaiGO 契约限制）
+_PROMISE_NOTE_MAX_CHARS = 400
 # 概述里一句话摘要的最大长度
 _SUMMARY_TEXT_MAX_CHARS = 100
 # 召回视图一次最多回 20 条（MaiGO 契约限制）
@@ -237,15 +241,15 @@ class MaigoAdapter:
         self,
         config: MaigoConfig,
         *,
-        client: MaigoClient,
-        pending_path: Any,
+        client: HttpMaiGOClient,
+        pending_path: Path,
         wall_now_ms: Callable[[], int] | None = None,
         session_id_gen: Callable[[], str] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._config = config
         self._client = client
-        self._queue = MaigoPendingQueue(pending_path)
+        self._queue = PendingQueue(pending_path)
         self._wall_now_ms = wall_now_ms if wall_now_ms is not None else _system_now_ms
         self._session_id_gen = session_id_gen if session_id_gen is not None else uuid_module.uuid4
         self._sleep = sleep
@@ -310,29 +314,23 @@ class MaigoAdapter:
         """向 MaiGO 回执跨端控制指令执行结果；网络失败只记日志，不影响主循环。"""
         body = {"status": status, "outcome": outcome, "message": message}
         try:
-            http_status, _reply = await self._client.ack_command(self._config.branch_id, command_id, body)
-        except MaigoUnavailable as exc:
+            await self._client.ack_command(self._config.branch_id, command_id, body)
+        except MaiGOError as exc:
             logger.warning(f"MaiGO 指令回执失败（{command_id}）：{exc}")
-            return
-        if http_status != 200:
-            logger.warning(f"MaiGO 指令回执被拒（{command_id}，HTTP {http_status}）")
 
     async def resolve_promise(self, anchor_id: int, *, status: str = "closed", note: str = "") -> bool:
         """请求 MaiGO 结案或作废一条跨端约定；成功返回 True，失败仅记日志不拖垮主循环。"""
         try:
-            http_status, _reply = await self._client.resolve_promise(
+            await self._client.resolve_promise(
                 anchor_id,
                 status=status,
-                note=note,
+                note=note[:_PROMISE_NOTE_MAX_CHARS],
                 branch_id=self._config.branch_id,
             )
-        except MaigoUnavailable as exc:
+        except MaiGOError as exc:
             logger.warning(f"MaiGO 约定结案失败（#{anchor_id}）：{exc}")
             return False
-        if 200 <= http_status < 300:
-            return True
-        logger.warning(f"MaiGO 约定结案返回异常状态码（#{anchor_id}）：HTTP {http_status}")
-        return False
+        return True
 
     async def relay_to_group(self, content: str) -> bool:
         """把一句话作为便条信令交给 MaiGO 转发 QQ 端发进群聊；成功返回 True，失败仅记日志不拖垮主循环。
@@ -354,29 +352,24 @@ class MaigoAdapter:
             "idempotency_key": idempotency_key("relay", text),
         }
         try:
-            http_status, _reply = await self._client.send_signal(self._checkout_id, body)
-        except MaigoUnavailable as exc:
+            await self._client.post_signal(self._checkout_id, body)
+        except MaiGOError as exc:
             logger.warning(f"MaiGO 群聊转达失败：{exc}")
             return False
-        if 200 <= http_status < 300:
-            return True
-        logger.warning(f"MaiGO 群聊转达返回异常状态码：HTTP {http_status}")
-        return False
+        return True
 
     async def poll_pending_commands_once(self) -> int:
         """主动补拉一次发往本分支的待执行指令并去重入队，返回本次新入队条数。"""
         if self._blocked:
             return 0
         try:
-            status, reply = await self._client.pending_commands(self._config.branch_id)
-        except MaigoUnavailable as exc:
-            logger.debug(f"补拉 MaiGO 待执行指令失败（稍后重试）：{exc}")
-            return 0
-        if status in (401, 403):
-            logger.warning(f"拉取 MaiGO 待执行指令被拒（HTTP {status}），令牌有问题")
+            reply = await self._client.list_pending_commands(self._config.branch_id)
+        except MaiGOAuthError as exc:
+            logger.warning(f"拉取 MaiGO 待执行指令被拒，令牌有问题：{exc}")
             self._blocked = True
             return 0
-        if status != 200 or not isinstance(reply, dict):
+        except MaiGOError as exc:
+            logger.debug(f"补拉 MaiGO 待执行指令失败（稍后重试）：{exc}")
             return 0
         commands = reply.get("commands")
         if not isinstance(commands, list):
@@ -418,7 +411,7 @@ class MaigoAdapter:
                 await self._sleep(COMMAND_POLL_CONNECTED_S)
                 continue
             try:
-                async for event_name, data in self._client.iter_notifications():
+                async for event_name, data in self._client.stream_notifications():
                     if not self._sse_connected:
                         self._sse_connected = True
                         retry_index = 0
@@ -430,7 +423,7 @@ class MaigoAdapter:
             except asyncio.CancelledError:
                 self._sse_connected = False
                 raise
-            except MaigoUnavailable as exc:
+            except MaiGOError as exc:
                 self._sse_connected = False
                 delay = COMMAND_SSE_RETRY_DELAYS_S[min(retry_index, len(COMMAND_SSE_RETRY_DELAYS_S) - 1)]
                 retry_index += 1
@@ -470,12 +463,12 @@ class MaigoAdapter:
             "save_id": self._save_id or None,
         }
         try:
-            status, reply = await self._client.checkout(body)
-        except MaigoUnavailable as exc:
+            reply = await self._client.checkout(body)
+        except MaiGOError as exc:
             logger.warning(f"MaiGO 签出失败，本会话不带 MaiGO 继续：{exc}")
             return
-        if status != 200 or not isinstance(reply, dict) or not reply.get("checkout_id"):
-            logger.warning(f"MaiGO 签出被拒（HTTP {status}），本会话不带 MaiGO 继续")
+        if not reply.get("checkout_id"):
+            logger.warning("MaiGO 签出的回复里没有场次编号，本会话不带 MaiGO 继续")
             return
         self._checkout_id = str(reply["checkout_id"])
         self._chat_in_count = 0
@@ -503,7 +496,7 @@ class MaigoAdapter:
         }
         self._queue.append(
             PendingItem(
-                kind=ITEM_CHECKIN,
+                kind=PendingKind.CHECKIN,
                 idempotency_key=f"checkin:{self._checkout_id}",
                 payload=body,
                 checkout_id=self._checkout_id,
@@ -583,49 +576,25 @@ class MaigoAdapter:
         if self._save_id:
             body["save_id"] = self._save_id
         try:
-            status, _reply = await self._client.heartbeat(self._checkout_id, body)
-        except MaigoUnavailable as exc:
-            logger.debug(f"MaiGO 心跳失败（静默重试）：{exc}")
-            return
-        if status in (401, 403):
-            logger.warning(f"MaiGO 心跳被拒（HTTP {status}），令牌有问题，心跳停到人工处理")
+            await self._client.heartbeat(self._checkout_id, body)
+        except MaiGOAuthError as exc:
+            logger.warning(f"MaiGO 心跳被拒，令牌有问题，心跳停到人工处理：{exc}")
             self._blocked = True
+        except MaiGOError as exc:
+            logger.debug(f"MaiGO 心跳失败（静默重试）：{exc}")
 
     async def _drain_once(self) -> None:
         """把待发队列按序发一遍：成功或可丢弃的去掉，该保留的连同其后的全部留下。"""
         if self._blocked:
             return
-        items = self._queue.load()
-        if not items:
-            return
-        remaining: list[PendingItem] | None = None
-        for index, item in enumerate(items):
-            status = await self._send_item(item)
-            if status is None or status in (401, 403) or status >= 500 or 300 <= status < 400:
-                # 网络失败（None）、令牌问题、服务端出错或重定向：从这里起全部保留，之后重试
-                if status in (401, 403):
-                    self._blocked = True
-                    logger.warning("MaiGO 拒绝（HTTP 401/403），令牌有问题：待发队列停住，等人工处理后重启")
-                remaining = items[index:]
-                break
-            if status >= 400:
-                logger.warning(f"MaiGO 拒绝了一条待发项（HTTP {status}），丢弃：{item.kind} {item.idempotency_key}")
-        if remaining is not None:
-            self._queue.replace(remaining)
-        else:
-            self._queue.replace([])
-
-    async def _send_item(self, item: PendingItem) -> int | None:
-        """发送一条待发项，回 HTTP 状态码；网络错误回 None。"""
-        try:
-            if item.kind == ITEM_CHECKIN:
-                status, _reply = await self._client.checkin(item.checkout_id, item.payload)
-            else:
-                status, _reply = await self._client.send_event(item.payload)
-        except MaigoUnavailable as exc:
-            logger.warning(f"MaiGO 暂时不可用，待发队列稍后重试：{exc}")
-            return None
-        return status
+        result = await self._queue.replay(self._client)
+        for item, exc in result.rejected:
+            logger.warning(f"MaiGO 拒绝了一条待发项，丢弃：{item.kind} {item.idempotency_key}：{exc}")
+        if isinstance(result.error, MaiGOAuthError):
+            self._blocked = True
+            logger.warning(f"MaiGO 令牌有问题：待发队列停住，等人工处理后重启：{result.error}")
+        elif result.error is not None:
+            logger.warning(f"MaiGO 暂时不可用，待发队列稍后重试：{result.error}")
 
     def _enqueue_interaction(self, player_name: str, player_uuid: str, *, joined: bool) -> None:
         self._enqueue_event(
@@ -643,7 +612,7 @@ class MaigoAdapter:
         """一条经历事件进待发队列；写坏了只记日志，不影响游戏。"""
         try:
             self._queue.append(
-                PendingItem(kind=ITEM_EVENT, idempotency_key=str(event["idempotency_key"]), payload=event)
+                PendingItem(kind=PendingKind.EVENT, idempotency_key=str(event["idempotency_key"]), payload=event)
             )
         except OSError as exc:
             logger.warning(f"待发队列写入失败，这条经历没报出去：{type(exc).__name__}: {exc}")
@@ -657,7 +626,7 @@ class MaigoContextSource:
     MaiGO 不可用时回空串，调用方静默降级。
     """
 
-    def __init__(self, client: MaigoClient, branch_id: str, visibility: str) -> None:
+    def __init__(self, client: HttpMaiGOClient, branch_id: str, visibility: str) -> None:
         self._client = client
         self._branch_id = branch_id
         self._visibility = visibility
@@ -666,18 +635,15 @@ class MaigoContextSource:
 
     async def context_text(self, save_id: str = "") -> str:
         """取 MaiGO 背景文字（稳定背景与实时动态拼在一起）；失败回空串。"""
-        params = {"branch_id": self._branch_id, "target_visibility": self._visibility}
-        if save_id:
-            params["save_id"] = save_id
-        if self._last_etag:
-            params["if_brief_etag"] = self._last_etag
         try:
-            status, reply = await self._client.context_view(params)
-        except MaigoUnavailable as exc:
+            reply = await self._client.get_context(
+                branch_id=self._branch_id,
+                target_visibility=self._visibility,
+                save_id=save_id,
+                if_brief_etag=self._last_etag,
+            )
+        except MaiGOError as exc:
             logger.info(f"取 MaiGO 背景失败，本轮不带：{exc}")
-            return ""
-        if status != 200 or not isinstance(reply, dict):
-            logger.info(f"取 MaiGO 背景被拒（HTTP {status}），本轮不带")
             return ""
         etag = str(reply.get("brief_etag") or "")
         if etag:
@@ -731,7 +697,7 @@ class MaigoMemoryService:
 class MaigoRecallSource:
     """查记忆工具的 MaiGO 一路来源：调召回视图（结构化命中），失败静默回空。"""
 
-    def __init__(self, client: MaigoClient, branch_id: str, visibility: str, now_ms: Callable[[], int]) -> None:
+    def __init__(self, client: HttpMaiGOClient, branch_id: str, visibility: str, now_ms: Callable[[], int]) -> None:
         self._client = client
         self._branch_id = branch_id
         self._visibility = visibility
@@ -743,21 +709,17 @@ class MaigoRecallSource:
         ``player`` 参数 MaiGO 的召回接口不收，本路忽略；时间窗换算成天数。
         """
         del player  # MaiGO 的召回按关键词与时间窗检索，不按本服玩家过滤
-        params = {
-            "query": query,
-            "days": str(self._days(since_ms)),
-            "limit": str(max(1, min(limit, _RECALL_MAX_LIMIT))),
-            "target_visibility": self._visibility,
-            "branch_id": self._branch_id,
-            "include_structured": "true",
-        }
         try:
-            status, reply = await self._client.recall_view(params)
-        except MaigoUnavailable as exc:
+            reply = await self._client.recall(
+                query=query,
+                days=self._days(since_ms),
+                limit=max(1, min(limit, _RECALL_MAX_LIMIT)),
+                target_visibility=self._visibility,
+                branch_id=self._branch_id,
+                include_structured=True,
+            )
+        except MaiGOError as exc:
             logger.info(f"查 MaiGO 召回失败，这一路静默降级：{exc}")
-            return []
-        if status != 200 or not isinstance(reply, dict):
-            logger.info(f"查 MaiGO 召回被拒（HTTP {status}），这一路静默降级")
             return []
         hits: list[RecallHit] = []
         for item in reply.get("hits") or []:

@@ -1,6 +1,6 @@
 # MaiGO 联动契约
 
-本文是 maicraft 与 MaiGO 对接的正式契约，描述 maicraft 这一侧做什么、发什么、给谁看；实现对照 `src/maicraft/maigo_adapter.py`、`maigo_client.py`、`maigo_pending.py`。部署步骤见 [deploy.md](deploy.md)。
+本文是 maicraft 与 MaiGO 对接的正式契约，描述 maicraft 这一侧做什么、发什么、给谁看；实现对照 `src/maicraft/maigo_adapter.py`；请求、失败分类与待发队列由 MaiGO 仓库的客户端包 `maigo-client`（`packages/maigo-client`）提供。部署步骤见 [deploy.md](deploy.md)。
 
 - 一次上线到下线 = 一个 `rehearsal` 场次。
 - 端名 `branch_id = "maicraft"`（MaiGO 侧已登记），平台 `platform = "minecraft"`，存档标识 `save_id` 用 mod 报的 `world.id`。
