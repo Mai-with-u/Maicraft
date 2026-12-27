@@ -27,6 +27,9 @@ def test_local_tool_definitions_names_and_parameters() -> None:
     notes = definitions[0]["function"]["parameters"]["properties"]
     assert notes["notebook"]["type"] == ["string", "null"]
     assert notes["todos"]["type"] == ["array", "null"]
+    assert notes["long_term_goal"]["type"] == ["string", "null"]
+    assert notes["todos"]["items"]["required"] == ["content", "status"]
+    assert {"id", "parent", "reason", "done_when"} <= set(notes["todos"]["items"]["properties"])
     assert "换存档后是另一份" in definitions[0]["function"]["description"]
     leave_def = next(item for item in definitions if item["function"]["name"] == "leave_game")
     assert "退出 Minecraft 服务器" in leave_def["function"]["description"]
@@ -143,7 +146,9 @@ async def test_relay_to_group_invokes_callback_then_cooldown(tmp_path: Path) -> 
         on_relay_to_group=on_relay,
         now_ms=lambda: now["ms"],
     )
-    reply = await tools.call("relay_to_group", {"content": "我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"})
+    reply = await tools.call(
+        "relay_to_group", {"content": "我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"}
+    )
     assert "已把这句话转达到群里" in reply
     assert calls == ["我被墙挡住了，谁来帮我往电解分离器倒桶水？机器在 -356,65,52"]
 
@@ -181,3 +186,21 @@ async def test_relay_to_group_failure_and_empty_content(tmp_path: Path) -> None:
 async def test_relay_to_group_without_callback_explains(tmp_path: Path) -> None:
     tools = _tools(tmp_path)
     assert "没有接通群聊转达" in await tools.call("relay_to_group", {"content": "在吗"})
+
+
+async def test_notes_long_term_goal_is_kept_until_replaced(tmp_path: Path) -> None:
+    tools = _tools(tmp_path)
+    await tools.call("notes", {"long_term_goal": "建一座灯塔"})
+    result = await tools.call("notes", {"notebook": "随手记", "long_term_goal": None})
+    assert "建一座灯塔" in result
+    assert "建一座灯塔" not in await tools.call("notes", {"long_term_goal": ""})
+
+
+async def test_notes_reports_todo_links_it_could_not_follow(tmp_path: Path) -> None:
+    tools = _tools(tmp_path)
+    tree = [{"content": "建灯塔", "status": "pending", "id": "塔"}, {"content": "烧玻璃", "status": "pending"}]
+    assert "上下级没接上" not in await tools.call("notes", {"todos": tree})
+    tree[1]["parent"] = "灯塔"
+    result = await tools.call("notes", {"todos": tree})
+    assert "上下级没接上" in result
+    assert "「烧玻璃」的上级「灯塔」不在待办里" in result

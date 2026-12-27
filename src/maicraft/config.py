@@ -214,7 +214,9 @@ class AgentConfig(BaseModel):
         default=10, ge=0, le=1440, description="空闲多少分钟后主动叫醒模型；0 表示不主动叫醒"
     )
     max_empty_turns: int = Field(default=3, ge=1, le=20, description="连续多少轮没有实际动作后停下")
-    long_term_goal: str = Field(default="", description="长期目标，原样放进提示词")
+    long_term_goal: str = Field(
+        default="", description="人定的长期目标，原样放进提示词，优先于角色自己定的；留空时由角色自己定"
+    )
     keep_recent_results: int = Field(default=6, ge=1, le=30, description="提示词里保留最近几条动作结果")
     memory_context_max_chars: int = Field(
         default=1500, ge=100, le=20000, description="每轮记忆背景一节的总字符上限，超了就截断"

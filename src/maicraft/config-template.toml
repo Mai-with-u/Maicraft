@@ -113,7 +113,7 @@ max_steps_per_turn = 30
 idle_replan_minutes = 10
 # 连续多少轮没有实际动作后停下
 max_empty_turns = 3
-# 长期目标，原样放进提示词
+# 你给角色定的长期目标，原样放进提示词，优先于角色自己定的；留空时由角色自己定
 long_term_goal = ""
 # 提示词里保留最近几条动作结果
 keep_recent_results = 6
