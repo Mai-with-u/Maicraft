@@ -12,12 +12,12 @@ import json
 from contextlib import suppress
 from typing import Any
 
+from maicraft.agent_session import LifecycleState
 from maicraft.config import MaicraftConfig
 from maicraft.control_client import ControlClient
 from maicraft.maigo_adapter import BranchCommandMessage
 from maicraft.supervisor import (
     LOGOUT_REASON,
-    LifecycleState,
     Supervisor,
 )
 from tests.fakes import (

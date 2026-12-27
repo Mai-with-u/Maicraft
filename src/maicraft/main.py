@@ -31,6 +31,7 @@ from maicraft.agent.mod_protocol import (
 )
 from maicraft.agent.notes import Notes
 from maicraft.agent.skills import SkillCatalog
+from maicraft.agent_session import LifecycleState
 from maicraft.config import ConfigValidationError, MaicraftConfig, load_config
 from maicraft.control_client import ControlClient, control_base_url
 from maicraft.instance_lock import InstanceAlreadyRunningError, SingleInstanceLock
@@ -38,7 +39,7 @@ from maicraft.llm import LLMClient
 from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
 from maicraft.mod_client import ModClient, ModUnavailable
 from maicraft.storage import LocalStore, open_local_store
-from maicraft.supervisor import LifecycleState, Supervisor
+from maicraft.supervisor import Supervisor
 from maicraft.utils.logger import configure_from_config, get_logger
 
 logger = get_logger("Main")
