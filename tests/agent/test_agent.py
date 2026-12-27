@@ -1059,3 +1059,65 @@ async def test_wall_clock_and_persona_injection_and_self_chat_dialogue(tmp_path:
         assert any("[我]：我在砍树" in line for line in harness.agent._chat_filter.recent_dialogue())
     finally:
         await harness.stop()
+
+
+async def _mod_with_running_goal() -> tuple[FakeMod, ManualClock, int]:
+    """一个角色身上已有目标在跑的 mod：目标由上一个进程下达，新进程内存里没有它。"""
+    clock = ManualClock()
+    mod = FakeMod(clock=clock)
+    await mod.invoke("execute", {"goal": {"ability": "gather", "purpose": "砍木头"}})
+    return mod, clock, max(mod.goals)
+
+
+async def test_takeover_goal_question_and_finish_wake_model(tmp_path: Path) -> None:
+    mod, clock, goal_id = await _mod_with_running_goal()
+    harness = Harness(tmp_path, mod=mod, clock=clock)
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        await pump()
+        # 目标照常在跑：接过来这件事本身不多叫醒一次
+        assert harness.llm.call_count == 1
+        mod.ask(goal_id, "动哪个箱子？")
+        await until(lambda: harness.llm.call_count >= 2)
+        assert "动哪个箱子？" in all_user_text(harness.llm, start=1)
+        await pump()
+        calls = harness.llm.call_count
+        mod.finish(goal_id)
+        await until(lambda: harness.llm.call_count > calls)
+        assert "结束了：done" in all_user_text(harness.llm, start=calls)
+    finally:
+        await harness.stop()
+
+
+async def test_takeover_running_goal_counts_as_busy_until_finished(tmp_path: Path) -> None:
+    mod, clock, goal_id = await _mod_with_running_goal()
+    config = make_config(idle_replan_minutes=1, max_empty_turns=5)
+    harness = Harness(tmp_path, mod=mod, clock=clock, config=config)
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        await pump(30)
+        harness.clock.advance(120)
+        await pump()
+        # 旧目标还在跑：不当成空闲去叫醒模型另派活
+        assert harness.llm.call_count == 1
+        mod.finish(goal_id)
+        await until(lambda: harness.llm.call_count >= 2)
+    finally:
+        await harness.stop()
+
+
+async def test_takeover_skips_finished_and_mod_own_decisions(tmp_path: Path) -> None:
+    mod, clock, goal_id = await _mod_with_running_goal()
+    mod.finish(goal_id)
+    mod.goals[-1] = {"goal_id": -1, "ability": "maicraft:death_recovery", "state": "running"}
+    harness = Harness(tmp_path, mod=mod, clock=clock)
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        await pump()
+        assert harness.agent._goal_watch.tracked_ids() == []
+        assert harness.llm.call_count == 1
+    finally:
+        await harness.stop()

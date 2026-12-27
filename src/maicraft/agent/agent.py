@@ -838,6 +838,7 @@ class Agent:
         scene_reply = await self._call(OBSERVE, {"what": "scene"})
         lookup_reply = await self._call(LOOKUP, {})
         goals_reply = await self._call(GOAL, {"operation": "list"})
+        self._adopt_running_goals(goals_reply)
         sections = [
             "以下是程序代为读取的开局资料；仍有效时直接使用，不重复读取。",
             "### observe what=self\n" + json_text(self_reply.raw),
@@ -846,6 +847,30 @@ class Agent:
             "### goal operation=list\n" + json_text(goals_reply.raw),
         ]
         return "\n\n".join(sections)
+
+    def _adopt_running_goals(self, reply: ModReply) -> None:
+        """把角色身上还没结束、程序却没在跟踪的目标接过来跟踪。
+
+        程序崩溃或重启后接管仍在线的角色时，之前下达的目标还在 mod 里跑，内存里的跟踪
+        名单却是空的：不接过来，它提问、停住、结束时都叫不醒模型，程序还会当角色闲着。
+        只登记，不替模型取消或回答。已在跟踪的保持原样，免得把下达时刻刷新成现在；
+        负数编号是 mod 自己挂出的决定，另有通道处理。
+        """
+        goals = reply.data.get("goals")
+        if not reply.ok or not isinstance(goals, list):
+            logger.warning(f"目标清单读不出来，这次没有接过旧目标：{reply.error_code} {reply.error_message}")
+            return
+        for item in goals:
+            run = goal_run_of(item) if isinstance(item, dict) else None
+            if run is None:
+                logger.warning(f"目标清单里有一项读不懂，跳过：{item}")
+                continue
+            if run.finished or run.goal_id <= 0 or self._goal_watch.tracking(run.goal_id):
+                continue
+            # 先记状态再跟踪：被暂停的目标不算忙，空闲叫醒要靠这条状态认出来
+            self._registry.note(run)
+            self._goal_watch.track(run)
+            logger.info(f"接过还没结束的目标 {run.goal_id}（{run.ability}，{run.state}）")
 
     @staticmethod
     def _ability_index(data: dict[str, Any]) -> str:
