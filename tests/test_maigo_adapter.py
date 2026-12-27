@@ -8,6 +8,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
+from maigo_client import HttpMaiGOClient, PendingKind, PendingQueue
+
 from maicraft.config import MaigoConfig
 from maicraft.maigo_adapter import (
     MaigoAdapter,
@@ -16,9 +19,21 @@ from maicraft.maigo_adapter import (
     MaigoRecallSource,
     idempotency_key,
 )
-from maicraft.maigo_client import MaigoClient
-from maicraft.maigo_pending import ITEM_EVENT, MaigoPendingQueue
 from tests.fakes import FakeMaigoHttp
+
+
+def make_client(http: FakeMaigoHttp) -> HttpMaiGOClient:
+    """真实客户端配假 HTTP 层：请求交给假件应答，假件抛的 OSError 当成连接失败。"""
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        try:
+            status, text = await http.send(request.method, str(request.url), body, dict(request.headers))
+        except OSError as exc:
+            raise httpx.ConnectError(str(exc)) from exc
+        return httpx.Response(status, text=text)
+
+    return HttpMaiGOClient("http://127.0.0.1:8768", transport=httpx.MockTransport(handle))
 
 
 def make_adapter(
@@ -34,7 +49,7 @@ def make_adapter(
     )
     adapter = MaigoAdapter(
         config,
-        client=MaigoClient("http://127.0.0.1:8768", sender=http),
+        client=make_client(http),
         pending_path=tmp_path / "maigo_pending.jsonl",
         wall_now_ms=lambda: wall[0],
         session_id_gen=lambda: "sess-1",
@@ -231,7 +246,7 @@ async def test_recovery_replays_pending_in_order(tmp_path: Path) -> None:
     # MaiGO 一直不可用：整批保留
     http.send_error = OSError("连接被拒绝")
     await adapter._drain_once()
-    assert [item.idempotency_key for item in MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load()] == ["k1", "k2"]
+    assert [item.idempotency_key for item in PendingQueue(tmp_path / "maigo_pending.jsonl").load()] == ["k1", "k2"]
 
     # 恢复后按序重放并清空
     http.send_error = None
@@ -239,7 +254,7 @@ async def test_recovery_replays_pending_in_order(tmp_path: Path) -> None:
     await adapter._drain_once()
     sent_keys = [body["idempotency_key"] for body in request_bodies(http, "POST", "/api/v1/events")][-2:]
     assert sent_keys == ["k1", "k2"]
-    assert MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load() == []
+    assert PendingQueue(tmp_path / "maigo_pending.jsonl").load() == []
 
 
 async def test_server_error_keeps_queue_for_retry(tmp_path: Path) -> None:
@@ -249,7 +264,7 @@ async def test_server_error_keeps_queue_for_retry(tmp_path: Path) -> None:
 
     await adapter._drain_once()
 
-    assert [item.idempotency_key for item in MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load()] == ["k1"]
+    assert [item.idempotency_key for item in PendingQueue(tmp_path / "maigo_pending.jsonl").load()] == ["k1"]
 
 
 async def test_other_4xx_is_discarded(tmp_path: Path) -> None:
@@ -259,7 +274,7 @@ async def test_other_4xx_is_discarded(tmp_path: Path) -> None:
 
     await adapter._drain_once()
 
-    assert MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load() == []
+    assert PendingQueue(tmp_path / "maigo_pending.jsonl").load() == []
 
 
 async def test_401_stops_and_keeps_until_restart(tmp_path: Path) -> None:
@@ -270,7 +285,7 @@ async def test_401_stops_and_keeps_until_restart(tmp_path: Path) -> None:
     await adapter._drain_once()
 
     # 停下保留：两条都在，且后续 drain 不再发任何请求
-    assert [item.idempotency_key for item in MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load()] == [
+    assert [item.idempotency_key for item in PendingQueue(tmp_path / "maigo_pending.jsonl").load()] == [
         "k1",
         "k2",
     ]
@@ -285,14 +300,12 @@ async def test_checkin_failure_kept_for_retry_but_4xx_discarded(tmp_path: Path) 
     await adapter.session_begin()
     http.reply("POST", "/api/v1/sessions/co-1/checkin", 503, "unavailable")
     await adapter.session_end()
-    assert [item.idempotency_key for item in MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load()] == [
-        "checkin:co-1"
-    ]
+    assert [item.idempotency_key for item in PendingQueue(tmp_path / "maigo_pending.jsonl").load()] == ["checkin:co-1"]
 
     # 签入被 4xx 拒绝：丢弃（场次已不存在，重放没有意义）
     http.reply("POST", "/api/v1/sessions/co-1/checkin", 404, "no session")
     await adapter._drain_once()
-    assert MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load() == []
+    assert PendingQueue(tmp_path / "maigo_pending.jsonl").load() == []
 
 
 async def test_mixed_batch_stops_at_first_failure_keeping_order(tmp_path: Path) -> None:
@@ -304,7 +317,7 @@ async def test_mixed_batch_stops_at_first_failure_keeping_order(tmp_path: Path) 
 
     await adapter._drain_once()
 
-    assert [item.idempotency_key for item in MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load()] == [
+    assert [item.idempotency_key for item in PendingQueue(tmp_path / "maigo_pending.jsonl").load()] == [
         "keep-5xx",
         "after",
     ]
@@ -321,7 +334,7 @@ async def test_context_text_combines_stable_and_live(tmp_path: Path) -> None:
         200,
         json.dumps({"brief_etag": "e1", "stable_brief": "稳定背景", "live_context": "实时动态"}),
     )
-    source = MaigoContextSource(MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group")
+    source = MaigoContextSource(make_client(http), "maicraft", "group")
 
     text = await source.context_text(save_id="world-1")
 
@@ -341,7 +354,7 @@ async def test_context_uses_etag_and_reuses_unchanged_stable(tmp_path: Path) -> 
         200,
         json.dumps({"brief_etag": "e1", "stable_brief": "稳定背景", "live_context": "实时动态"}),
     )
-    source = MaigoContextSource(MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group")
+    source = MaigoContextSource(make_client(http), "maicraft", "group")
     await source.context_text()
 
     http.reply(
@@ -359,7 +372,7 @@ async def test_context_uses_etag_and_reuses_unchanged_stable(tmp_path: Path) -> 
 async def test_context_failure_degrades_to_empty(tmp_path: Path) -> None:
     _adapter, _wall, http = make_adapter(tmp_path)
     http.send_error = OSError("连接被拒绝")
-    source = MaigoContextSource(MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group")
+    source = MaigoContextSource(make_client(http), "maicraft", "group")
 
     assert await source.context_text() == ""
 
@@ -376,7 +389,7 @@ async def test_memory_service_appends_maigo_section_after_local(tmp_path: Path) 
     )
     combined = MaigoMemoryService(
         DisabledMemoryService(),
-        MaigoContextSource(MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group"),
+        MaigoContextSource(make_client(http), "maicraft", "group"),
     )
 
     context = await combined.context()
@@ -395,7 +408,7 @@ async def test_memory_service_failure_keeps_local_only(tmp_path: Path) -> None:
     http.send_error = OSError("连接被拒绝")
     combined = MaigoMemoryService(
         DisabledMemoryService(),
-        MaigoContextSource(MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group"),
+        MaigoContextSource(make_client(http), "maicraft", "group"),
     )
 
     context = await combined.context()
@@ -428,9 +441,7 @@ async def test_recall_source_maps_structured_hits(tmp_path: Path) -> None:
             }
         ),
     )
-    source = MaigoRecallSource(
-        MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group", now_ms=lambda: wall[0]
-    )
+    source = MaigoRecallSource(make_client(http), "maicraft", "group", now_ms=lambda: wall[0])
 
     hits = await source.search("钻石", "", None, 20)
 
@@ -452,9 +463,7 @@ async def test_recall_days_window_from_since_ms(tmp_path: Path) -> None:
     _adapter, wall, http = make_adapter(tmp_path)
     wall[0] = 1_700_000_000_000
     http.reply("GET", "/api/v1/views/recall", 200, json.dumps({"ok": True, "text": "", "hits": []}))
-    source = MaigoRecallSource(
-        MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group", now_ms=lambda: wall[0]
-    )
+    source = MaigoRecallSource(make_client(http), "maicraft", "group", now_ms=lambda: wall[0])
     three_days_ms = 3 * 24 * 60 * 60 * 1000
 
     await source.search("钻石", "", wall[0] - three_days_ms, 5)
@@ -466,7 +475,7 @@ async def test_recall_days_window_from_since_ms(tmp_path: Path) -> None:
 async def test_recall_failure_returns_empty_silently(tmp_path: Path) -> None:
     _adapter, _wall, http = make_adapter(tmp_path)
     http.send_error = OSError("连接被拒绝")
-    source = MaigoRecallSource(MaigoClient("http://127.0.0.1:8768", sender=http), "maicraft", "group", now_ms=lambda: 0)
+    source = MaigoRecallSource(make_client(http), "maicraft", "group", now_ms=lambda: 0)
 
     assert await source.search("钻石", "", None, 20) == []
 
@@ -475,9 +484,9 @@ def test_pending_event_items_carry_idempotency_key_and_payload(tmp_path: Path) -
     adapter, _wall, _http = make_adapter(tmp_path)
     adapter.report_speech("in", "Steve", "", "你好", private=False)
 
-    items = MaigoPendingQueue(tmp_path / "maigo_pending.jsonl").load()
+    items = PendingQueue(tmp_path / "maigo_pending.jsonl").load()
     assert len(items) == 1
-    assert items[0].kind == ITEM_EVENT
+    assert items[0].kind == PendingKind.EVENT
     assert items[0].idempotency_key == items[0].payload["idempotency_key"]
     assert items[0].payload["verbatim"] == "你好"
 
@@ -538,23 +547,24 @@ async def test_sse_branch_command_enqueues_without_polling(tmp_path: Path) -> No
         "GET", "/api/v1/branches/maicraft/commands/pending", 200, json.dumps({"branch_id": "maicraft", "commands": []})
     )
 
-    async def fake_sse(_url: str, _headers: dict[str, str]):
-        yield ("connected", {"ok": True})
-        yield (
-            "branch_command",
-            {
-                "command_id": "cmd-sse-1",
-                "target_branch": "maicraft",
-                "source_branch": "maibot",
-                "action": "wake",
-                "reason": "SSE 推送上号",
-                "requester": "测试玩家",
-            },
-        )
+    command = {
+        "command_id": "cmd-sse-1",
+        "target_branch": "maicraft",
+        "source_branch": "maibot",
+        "action": "wake",
+        "reason": "SSE 推送上号",
+        "requester": "测试玩家",
+    }
+    http.reply(
+        "GET",
+        "/api/v1/stream/notifications",
+        200,
+        'event: connected\ndata: {"ok": true}\n\n'
+        f"event: branch_command\ndata: {json.dumps(command, ensure_ascii=False)}\n\n",
+    )
 
     config = MaigoConfig(enabled=True, url="http://127.0.0.1:8768", branch_id="maicraft", visibility="group")
-    client = MaigoClient("http://127.0.0.1:8768", sender=http, sse_opener=fake_sse)
-    adapter = MaigoAdapter(config, client=client, pending_path=tmp_path / "maigo_pending.jsonl")
+    adapter = MaigoAdapter(config, client=make_client(http), pending_path=tmp_path / "maigo_pending.jsonl")
     adapter.start_command_listener()
     try:
         cmd = await adapter.next_command()

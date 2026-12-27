@@ -19,6 +19,8 @@ dependencies = [
     "fastmcp>=4.2,<5",
     # mod 的 /control 控制接口的 HTTP 库；fastmcp 本身已依赖它，这里显式声明我们直接用到
     "httpx2>=2,<3",
+    # 连接 MaiGO 的官方客户端，来源见 [tool.uv.sources]
+    "maigo-client",
 ]
 
 [project.scripts]
@@ -44,6 +46,10 @@ packages = ["src/maicraft"]
 name = "pypi"
 url = "https://pypi.org/simple"
 default = true
+
+# MaiGO 客户端没有发布到 PyPI，按提交号从它的仓库安装；升级时改 rev 并重新 uv lock
+[tool.uv.sources]
+maigo-client = { git = "https://github.com/Mai-with-u/MaiGO", subdirectory = "packages/maigo-client", rev = "a0c7b82d3b0a97a2753dfa97c339c973417e87da" }
 
 [tool.ruff]
 line-length = 120

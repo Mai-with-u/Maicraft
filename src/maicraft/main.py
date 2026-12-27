@@ -16,6 +16,8 @@ from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
+from maigo_client import HttpMaiGOClient
+
 from maicraft.agent.agent import Agent
 from maicraft.agent.memory_service import DisabledMemoryService, LocalMemoryService, MemoryService
 from maicraft.agent.mod_protocol import (
@@ -34,7 +36,6 @@ from maicraft.control_client import ControlClient, control_base_url
 from maicraft.instance_lock import InstanceAlreadyRunningError, SingleInstanceLock
 from maicraft.llm import LLMClient
 from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
-from maicraft.maigo_client import MaigoClient
 from maicraft.mod_client import ModClient, ModUnavailable
 from maicraft.storage import LocalStore, open_local_store
 from maicraft.supervisor import LifecycleState, Supervisor
@@ -46,6 +47,8 @@ logger = get_logger("Main")
 INTERRUPT_EXIT_CODE = 130
 # 收到退出信号后等优雅下线的时限：超过就再取消一次，强制退出。
 GRACEFUL_EXIT_TIMEOUT_S = 20.0
+# 一次 MaiGO 请求的总时限（毫秒）：要短于优雅下线的时限，下线时的签入才来得及收尾。
+MAIGO_TIMEOUT_MS = 10_000
 # 单实例锁：已有实例时最多等这么久（覆盖服务管理器重启时旧实例还没退完的交接窗口），
 # 每秒轮询一次；仍拿不到就退出码 0 退出（Restart=on-failure 不会因此无限重启）。
 INSTANCE_LOCK_PATH = Path("data") / "maicraft.lock"
@@ -90,7 +93,15 @@ def build_maigo(config: MaicraftConfig) -> MaigoAdapter | None:
     """按配置给 MaiGO 联动适配层；未启用时返回 None，零行为。"""
     if not config.maigo.enabled:
         return None
-    client = MaigoClient(config.maigo.url, bearer_token=config.maigo.token)
+    client = HttpMaiGOClient(
+        config.maigo.url,
+        token=config.maigo.token,
+        timeout_ms=MAIGO_TIMEOUT_MS,
+        # 签入也用这个短时限：下线要等它收尾，没发成的留在待发队列里下次再发
+        heavy_write_timeout_ms=MAIGO_TIMEOUT_MS,
+        # 系统配了代理时照样走代理，与连接 mod 的方式一致
+        trust_env=True,
+    )
     return MaigoAdapter(config.maigo, client=client, pending_path=Path("data") / "maigo_pending.jsonl")
 
 
