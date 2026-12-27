@@ -24,6 +24,9 @@ GOAL = "goal"
 EVENTS = "events"
 TOOLS_FOR_MODEL = (OBSERVE, LOOKUP, EXECUTE, GOAL)
 
+# goal 工具里只读不改的操作
+READ_ONLY_GOAL_OPERATIONS = frozenset({"get", "list", "request"})
+
 # 记地点能力在目标运行里的 ID：它当场改世界记忆，调用方据此作废速览里记住的地点的缓存。
 REMEMBER = "maicraft:remember"
 

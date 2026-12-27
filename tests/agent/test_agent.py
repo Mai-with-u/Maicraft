@@ -12,6 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+import pytest
 from loguru import logger as loguru_logger
 
 from maicraft.agent.agent import Agent
@@ -568,10 +569,19 @@ async def test_idle_wake_until_max_empty_turns_then_external_event_resumes(tmp_p
         await harness.stop()
 
 
-async def test_turn_that_only_edits_notes_counts_as_empty(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("notes", {"notebook": "又改了一次"}),
+        ("observe", {"what": "self"}),
+        ("lookup", {"what": "abilities"}),
+        ("goal", {"operation": "list"}),
+    ],
+)
+async def test_turn_without_real_action_counts_as_empty(tmp_path: Path, tool: str, arguments: dict[str, Any]) -> None:
     harness = Harness(tmp_path, config=make_config(idle_replan_minutes=1, max_empty_turns=2))
     for index in range(10):
-        harness.llm.steps.append(llm_tool_call("notes", {"notebook": f"第 {index} 次改"}, f"call-{index}"))
+        harness.llm.steps.append(llm_tool_call(tool, arguments, f"call-{index}"))
         harness.llm.steps.append(llm_text())
     harness.start()
     try:
@@ -580,7 +590,7 @@ async def test_turn_that_only_edits_notes_counts_as_empty(tmp_path: Path) -> Non
         harness.clock.advance(61)
         await until(lambda: harness.llm.call_count >= 4)
         await pump()
-        # 两轮都只改了笔记，达到上限，不再空闲叫醒
+        # 两轮都只是看看或改笔记，达到上限，不再空闲叫醒
         harness.clock.advance(600)
         await pump()
         assert harness.llm.call_count == 4

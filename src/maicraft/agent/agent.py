@@ -40,6 +40,7 @@ from .mod_protocol import (
     NO_REPLY,
     OBSERVE,
     PAUSED,
+    READ_ONLY_GOAL_OPERATIONS,
     TOOLS_FOR_MODEL,
     EventsPage,
     GoalRun,
@@ -872,8 +873,8 @@ class Agent:
     async def _model_steps(self, messages: list[dict[str, Any]]) -> bool:
         """循环调模型、执行工具调用，最多 ``max_steps_per_turn`` 次模型调用。
 
-        返回这一轮模型有没有实际动作；只查资料、只改笔记不算，否则改一次待办就会让空闲轮一直续下去。模型服务不可用（fatal）时转入每小时
-        重试一次的状态；瞬时失败重试仍不行时，这一轮的叫醒内容留到稍后放回队列。
+        返回这一轮模型有没有实际动作。模型服务不可用（fatal）时转入每小时重试一次的状态；
+        瞬时失败重试仍不行时，这一轮的叫醒内容留到稍后放回队列。
         """
         max_steps = self._config.agent.max_steps_per_turn
         used_tools = False
@@ -891,9 +892,7 @@ class Agent:
             messages.append(assistant)
             if not tool_calls:
                 break
-            used_tools = used_tools or any(
-                (call.get("function") or {}).get("name") not in PASSIVE_TOOL_NAMES for call in tool_calls
-            )
+            used_tools = used_tools or any(_takes_action(call) for call in tool_calls)
             for tool_call in tool_calls:
                 messages.append(await self._execute_tool_call(tool_call))
                 if self._leave_requested:
@@ -1364,6 +1363,25 @@ def _build_system_prompt(config: MaicraftConfig) -> str:
 
 def _image_data_url(image: ModImage) -> str:
     return f"data:{image.mime_type};base64,{image.data}"
+
+
+def _takes_action(tool_call: dict[str, Any]) -> bool:
+    """这次工具调用算不算实际动作：看现场、查资料、查目标、改笔记都不算。
+
+    空闲时被叫醒，模型多半会先看一眼再决定；看一眼也算动作的话，没事可做时空闲轮会一直续下去。
+    """
+    function = tool_call.get("function") or {}
+    name = function.get("name")
+    if name in PASSIVE_TOOL_NAMES or name in (OBSERVE, LOOKUP):
+        return False
+    if name != GOAL:
+        return True
+    try:
+        arguments = json.loads(str(function.get("arguments") or "{}"))
+    except json.JSONDecodeError:
+        # 参数读不懂的调用不会发给 mod，什么都没做成
+        return False
+    return not isinstance(arguments, dict) or arguments.get("operation") not in READ_ONLY_GOAL_OPERATIONS
 
 
 def _idle_summary(idle_minutes: int, max_empty_turns: int) -> str:
