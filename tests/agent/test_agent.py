@@ -576,6 +576,8 @@ async def test_idle_wake_until_max_empty_turns_then_external_event_resumes(tmp_p
         ("observe", {"what": "self"}),
         ("lookup", {"what": "abilities"}),
         ("goal", {"operation": "list"}),
+        # 模型把参数写错类型时，mod 会拒绝，主循环要照常往下走
+        ("goal", {"operation": ["list"]}),
     ],
 )
 async def test_turn_without_real_action_counts_as_empty(tmp_path: Path, tool: str, arguments: dict[str, Any]) -> None:

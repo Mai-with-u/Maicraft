@@ -1381,7 +1381,9 @@ def _takes_action(tool_call: dict[str, Any]) -> bool:
     except json.JSONDecodeError:
         # 参数读不懂的调用不会发给 mod，什么都没做成
         return False
-    return not isinstance(arguments, dict) or arguments.get("operation") not in READ_ONLY_GOAL_OPERATIONS
+    # 操作名写错类型或没写时，mod 会拒绝，同样什么都没做成
+    operation = arguments.get("operation") if isinstance(arguments, dict) else None
+    return isinstance(operation, str) and operation not in READ_ONLY_GOAL_OPERATIONS
 
 
 def _idle_summary(idle_minutes: int, max_empty_turns: int) -> str:
