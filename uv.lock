@@ -710,7 +710,7 @@ requires-dist = [
     { name = "fastmcp", specifier = ">=4.2,<5" },
     { name = "httpx2", specifier = ">=2,<3" },
     { name = "loguru" },
-    { name = "maigo-client", git = "https://github.com/Mai-with-u/MaiGO?subdirectory=packages%2Fmaigo-client&rev=a0c7b82d3b0a97a2753dfa97c339c973417e87da" },
+    { name = "maigo-client", git = "https://github.com/Mai-with-u/MaiGO?subdirectory=packages%2Fmaigo-client&rev=a3c1dadc5f3c75a6b47853f4c6ba8c4595bcd9a9" },
     { name = "openai", specifier = ">=1.0.0" },
     { name = "packaging" },
     { name = "pydantic", specifier = ">=2" },
@@ -726,7 +726,7 @@ dev = [
 [[package]]
 name = "maigo-client"
 version = "0.1.0"
-source = { git = "https://github.com/Mai-with-u/MaiGO?subdirectory=packages%2Fmaigo-client&rev=a0c7b82d3b0a97a2753dfa97c339c973417e87da#a0c7b82d3b0a97a2753dfa97c339c973417e87da" }
+source = { git = "https://github.com/Mai-with-u/MaiGO?subdirectory=packages%2Fmaigo-client&rev=a3c1dadc5f3c75a6b47853f4c6ba8c4595bcd9a9#a3c1dadc5f3c75a6b47853f4c6ba8c4595bcd9a9" }
 dependencies = [
     { name = "httpx" },
 ]
