@@ -29,7 +29,7 @@ from .context import ContextStore, compact_history, shorten_tool_result, trim_to
 from .event_stream import EventStream
 from .goal_registry import GoalRegistry, goal_label, json_text
 from .goal_watch import GoalWatch
-from .local_tools import LOCAL_TOOL_NAMES, LocalTools, local_tool_definitions
+from .local_tools import LOCAL_TOOL_NAMES, PASSIVE_TOOL_NAMES, LocalTools, local_tool_definitions
 from .memory_service import MemoryService
 from .memory_tools import MemoryTools
 from .mod_protocol import (
@@ -872,7 +872,7 @@ class Agent:
     async def _model_steps(self, messages: list[dict[str, Any]]) -> bool:
         """循环调模型、执行工具调用，最多 ``max_steps_per_turn`` 次模型调用。
 
-        返回这一轮模型有没有发起过工具调用。模型服务不可用（fatal）时转入每小时
+        返回这一轮模型有没有实际动作；只查资料、只改笔记不算，否则改一次待办就会让空闲轮一直续下去。模型服务不可用（fatal）时转入每小时
         重试一次的状态；瞬时失败重试仍不行时，这一轮的叫醒内容留到稍后放回队列。
         """
         max_steps = self._config.agent.max_steps_per_turn
@@ -891,7 +891,9 @@ class Agent:
             messages.append(assistant)
             if not tool_calls:
                 break
-            used_tools = True
+            used_tools = used_tools or any(
+                (call.get("function") or {}).get("name") not in PASSIVE_TOOL_NAMES for call in tool_calls
+            )
             for tool_call in tool_calls:
                 messages.append(await self._execute_tool_call(tool_call))
                 if self._leave_requested:

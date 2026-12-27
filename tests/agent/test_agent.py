@@ -568,6 +568,26 @@ async def test_idle_wake_until_max_empty_turns_then_external_event_resumes(tmp_p
         await harness.stop()
 
 
+async def test_turn_that_only_edits_notes_counts_as_empty(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, config=make_config(idle_replan_minutes=1, max_empty_turns=2))
+    for index in range(10):
+        harness.llm.steps.append(llm_tool_call("notes", {"notebook": f"第 {index} 次改"}, f"call-{index}"))
+        harness.llm.steps.append(llm_text())
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 2)
+        await pump()
+        harness.clock.advance(61)
+        await until(lambda: harness.llm.call_count >= 4)
+        await pump()
+        # 两轮都只改了笔记，达到上限，不再空闲叫醒
+        harness.clock.advance(600)
+        await pump()
+        assert harness.llm.call_count == 4
+    finally:
+        await harness.stop()
+
+
 async def test_no_idle_wake_while_goal_tracked(tmp_path: Path) -> None:
     harness = Harness(tmp_path, config=make_config(idle_replan_minutes=1, max_empty_turns=1))
     harness.llm.steps.append(

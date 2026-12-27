@@ -16,11 +16,13 @@ from .notes import MAX_LONG_TERM_GOAL_CHARS, Notes
 from .recall import RecallSearch, recall_tool_definition
 from .skills import SkillCatalog
 
-__all__ = ["LOCAL_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
+__all__ = ["LOCAL_TOOL_NAMES", "PASSIVE_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
 
 # 两次群聊转达之间的最小间隔：转达是低频捎话，防止模型拿来刷屏
 _RELAY_COOLDOWN_MS = 30 * 60_000
 
+# 只查资料或只改笔记的工具：一轮里只用了它们，不算有实际动作
+PASSIVE_TOOL_NAMES = frozenset({"notes", "read_skill", "retrieve", "recall"})
 LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", "leave_game", "relay_to_group", *MEMORY_TOOL_NAMES)
 
 
