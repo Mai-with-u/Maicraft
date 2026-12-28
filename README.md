@@ -10,7 +10,7 @@ Maicraft 是一个独立运行的程序，通过 [MaiCraftMod](https://github.co
 
 - Python 3.12
 - [uv](https://docs.astral.sh/uv/)
-- 装了 MaiCraftMod 的 Minecraft 客户端
+- 装了 MaiCraftMod 的 Minecraft 客户端，或者开了服务端角色的 Minecraft 服务端（见下面"两种运行模式"）
 - agent 必须和游戏在同一台机器上：mod 的 MCP 端点只允许本机访问
 
 ## 安装与运行
@@ -29,12 +29,34 @@ uv run maicraft --config 其他路径.toml  # 指定配置文件，默认用运�
 
 第一次运行时，程序会从随程序打包的 `config-template.toml` 复制生成 `config.toml`，所以在任意目录都能运行。运行前必须先填 `[llm]` 里的模型和 API key。之后模板更新时，程序会升级旧配置文件（先备份，保留你的设置和注释；模板里没有的旧段和旧字段会被去掉）。从旧版本升级时，原文件留有 `config.toml.backup` 备份。
 
+## 两种运行模式
+
+用 `[mod].mode` 选操作哪种角色，`[mod].url` 的端口要跟着改：
+
+| | `server_bot`（默认） | `client` |
+|---|---|---|
+| 操作的角色 | 服务端角色，没有画面 | 本机游戏客户端里的角色，例如直播用的客户端 |
+| 端口 | 8767 | 8766 |
+| 什么时候玩 | 按 mod 侧的作息自动上下线 | 人把客户端开进世界后开始，退出世界后停下 |
+| 真人用客户端登录 | 让位，等真人退服 | 正常情况，照常玩 |
+| 服务器里没有别人 | 放慢，默认 60 分钟想一次 | 不放慢，按 `[agent].idle_replan_minutes` |
+
+`client` 模式的用法：
+
+1. 在 `config.toml` 里写 `[mod].mode = "client"`，`url` 保持默认的 `http://127.0.0.1:8766/mcp`。从旧配置升级时要自己加上 `mode` 这一行。
+2. 运行 `uv run maicraft`。它和游戏谁先开都行，游戏没开或停在主菜单时会一直等。
+3. 进入世界，角色开始玩。掉线重进、重启游戏后会自动接上，不用重启 Maicraft。
+
+同一个客户端同时只能由一个程序操作。用 Maicraft 时，先停用其他会操作这个客户端的程序（例如 Amaidesu 自带的 Minecraft 玩法），否则会抢着下达目标。
+
+停掉 Maicraft 不会关闭游戏，也不会取消已经下达的目标，角色会把手上的目标做完。`[server_bot]` 里的上下线设置在这个模式下不起作用，也不接收 MaiGO 转来的上线、下线指令。
+
 ## 配置
 
 配置文件是 TOML 格式，逐段说明（字段含义也写在模板的注释里）：
 
 - `[llm]`：调用的模型。`model`（模型名称）、`api_key`（API 密钥，必须自己填）、`base_url`（API 地址，留空用服务方默认）、`temperature`、`max_tokens`、`supports_vision`（模型能不能看图；不能时画面只取旁边的文字）、`request_timeout_s`。
-- `[mod]`：与 mod 的连接。`url`（mod 的 MCP 端点地址，默认 `http://127.0.0.1:8766/mcp`）、`events_wait_ms`（事件长轮询的单次等待毫秒数）。
+- `[mod]`：与 mod 的连接。`mode`（操作服务端角色还是客户端里的角色，见上面"两种运行模式"）、`url`（mod 的 MCP 端点地址，默认 `http://127.0.0.1:8766/mcp`）、`events_wait_ms`（事件长轮询的单次等待毫秒数）。
 - `[agent]`：agent 行为。`max_steps_per_turn`（一轮对话里最多执行的动作步数）、`idle_replan_minutes`（空闲多少分钟后主动叫醒模型，0 表示不叫醒）、`max_empty_turns`（连续多少轮没有实际动作后停下）、`long_term_goal`（长期目标，原样放进提示词）、`keep_recent_results`（提示词里保留最近几条动作结果）。
 - `[chat]`：公屏聊天。`mention_names`（除角色名之外还接受哪些称呼）、`batch_window_ms`（把相邻消息合并处理的等待毫秒数）。
 - `[maigo]`：MaiGO 共享记忆服务的对接。目前只定义了接口，还没有接入；`enabled = true` 时程序会打一条警告并按未启用运行。

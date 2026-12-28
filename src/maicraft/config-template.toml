@@ -99,7 +99,11 @@ name = "sequential"
 seed = 0
 
 [mod]
-# mod 的 MCP 端点地址
+# 操作哪种角色：
+# server_bot = 服务端角色，按作息自动上下线，真人用客户端登录时让位（端口默认 8767）
+# client = 本机游戏客户端里的角色，例如直播用的客户端；人把客户端开进世界后开始玩，退出世界后停下（端口默认 8766）
+mode = "server_bot"
+# mod 的 MCP 端点地址，端口要和上面的 mode 对应
 url = "http://127.0.0.1:8766/mcp"
 # 事件长轮询的单次等待毫秒数
 events_wait_ms = 25000

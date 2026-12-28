@@ -24,9 +24,9 @@ _RELAY_COOLDOWN_MS = 30 * 60_000
 LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", "leave_game", "relay_to_group", *MEMORY_TOOL_NAMES)
 
 
-def local_tool_definitions() -> list[dict[str, Any]]:
-    """全部本地工具的 OpenAI 工具格式定义。"""
-    return [
+def local_tool_definitions(*, can_leave_game: bool = True) -> list[dict[str, Any]]:
+    """本地工具的 OpenAI 工具格式定义；``can_leave_game`` 为假时不给主动下线工具。"""
+    definitions = [
         {
             "type": "function",
             "function": {
@@ -138,6 +138,9 @@ def local_tool_definitions() -> list[dict[str, Any]]:
         },
         *memory_tool_definitions(),
     ]
+    if can_leave_game:
+        return definitions
+    return [item for item in definitions if item["function"]["name"] != "leave_game"]
 
 
 class LocalTools:
@@ -198,10 +201,7 @@ class LocalTools:
         now_ms = int(self._now_ms()) if self._now_ms is not None else 0
         if now_ms and self._last_relay_ms and now_ms - self._last_relay_ms < _RELAY_COOLDOWN_MS:
             wait_min = (_RELAY_COOLDOWN_MS - (now_ms - self._last_relay_ms)) // 60_000 + 1
-            return (
-                f"刚转达过一句话，群里还没消化，先等约 {wait_min} 分钟再转达；"
-                "急事就直接在游戏公屏再说一遍。"
-            )
+            return f"刚转达过一句话，群里还没消化，先等约 {wait_min} 分钟再转达；急事就直接在游戏公屏再说一遍。"
         delivered = await self._on_relay_to_group(content)
         if delivered:
             self._last_relay_ms = now_ms

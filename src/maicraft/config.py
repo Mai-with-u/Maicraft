@@ -199,6 +199,10 @@ class ModConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    mode: Literal["server_bot", "client"] = Field(
+        default="server_bot",
+        description="操作哪种角色：server_bot = 服务端角色，按作息自动上下线；client = 本机游戏客户端里的角色",
+    )
     url: str = Field(default="http://127.0.0.1:8766/mcp", description="mod 的 MCP 端点地址")
     events_wait_ms: int = Field(default=25000, ge=1000, le=55000, description="事件长轮询的单次等待毫秒数")
     bearer_token: str = Field(default="", description="访问 mod 端点用的 Bearer 令牌；留空表示端点不需要鉴权")

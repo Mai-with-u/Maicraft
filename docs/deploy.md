@@ -85,11 +85,12 @@ uv run maicraft --check
 
 ```toml
 [mod]
+mode = "server_bot"
 url = "http://127.0.0.1:8767/mcp"
 bearer_token = "与 mod 侧 serverBot.bearerToken 相同的字符串"
 ```
 
-注意端口是 **8767**（mod 的服务端模式端点），不是直播客户端模式的 8766。`bearer_token` 必须与 mod 侧 `serverBot.bearerToken` 一字不差。
+注意端口是 **8767**（mod 的服务端模式端点），不是直播客户端模式的 8766。要操作本机客户端里的角色，见 [README](../README.md) 的"两种运行模式"。`bearer_token` 必须与 mod 侧 `serverBot.bearerToken` 一字不差。
 
 ### `[llm]`：模型
 

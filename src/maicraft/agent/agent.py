@@ -68,6 +68,8 @@ from .world_identity import WorldIdentity
 logger = get_logger("Agent")
 
 SYSTEM_PROMPT = (Path(__file__).with_name("prompts") / "system.md").read_text(encoding="utf-8")
+# 操作本机游戏客户端时接在系统提示词后面的说明
+CLIENT_MODE_PROMPT = (Path(__file__).with_name("prompts") / "client_mode.md").read_text(encoding="utf-8")
 
 # 连不上 mod 时的重试间隔（秒）：连续失败逐档放慢，最慢 30 秒一次。游戏可能还没开，不算事故。
 CONNECT_RETRY_DELAYS_S = (1.0, 2.0, 5.0, 10.0, 30.0)
@@ -140,6 +142,8 @@ class Agent:
         ``extra_recall_sources`` 是查记忆工具的额外结果来源（联动时注入 MaiGO 一路）。
         """
         self._config = config
+        # 操作本机游戏客户端：客户端由真人开关，没有主动下线，也不因服务器里没有别人而放慢
+        self._client_mode = config.mod.mode == "client"
         self._llm = llm
         self._raw_call = call
         self._mod = mod
@@ -183,7 +187,7 @@ class Agent:
             self._store,
             recall,
             memory_writer,
-            on_leave_game=self._on_leave_game,
+            on_leave_game=None if self._client_mode else self._on_leave_game,
             on_relay_to_group=relay_remote_cb if callable(relay_remote_cb) else None,
             now_ms=self._now_ms,
         )
@@ -226,7 +230,7 @@ class Agent:
         self._leave_requested = False
         self._leave_reason = ""
 
-        self._tools: list[dict[str, Any]] = local_tool_definitions()
+        self._tools: list[dict[str, Any]] = local_tool_definitions(can_leave_game=not self._client_mode)
         # 稳定前缀自检：每轮消息 = system + 开局资料 + 本轮资料，前两段逐轮复用同一字符串，
         # 服务端前缀缓存靠它命中；被意外改写时守卫记告警
         self._prefix_guard = PrefixGuard("Agent")
@@ -388,6 +392,10 @@ class Agent:
         重启后事件不补发，这一次全量读取是名单的唯一初始来源；读不到就先按有人在
         档位开始，名单等事件与定时复核再补。
         """
+        if self._client_mode:
+            # 退回主菜单时与 mod 的连接并不会断。重进世界要当作重新连上：重读现场并立刻跑第一轮，
+            # 否则会一直等到空闲叫醒才动。
+            self._connected = False
         self._session_active = True
         self._leave_requested = False
         self._leave_reason = ""
@@ -418,7 +426,8 @@ class Agent:
         try:
             self._goal_watch.start()
             background_tasks.append(asyncio.create_task(self._chat_loop()))
-            if self._session_active:
+            if self._session_active and not self._client_mode:
+                # 定时复核只用来纠正有人在/没人在的档位，客户端模式不分档
                 background_tasks.append(asyncio.create_task(self._presence_loop()))
             await self._main_loop()
         finally:
@@ -513,7 +522,7 @@ class Agent:
             for tool in tools
             if tool.name in TOOLS_FOR_MODEL
         ]
-        self._tools = mod_tools + local_tool_definitions()
+        self._tools = mod_tools + local_tool_definitions(can_leave_game=not self._client_mode)
         await self._skills.refresh()
         self._reset_conversation_state()
         try:
@@ -618,8 +627,8 @@ class Agent:
         return self._config.agent.max_empty_turns
 
     def _set_quiet(self, quiet: bool) -> None:
-        """切换有人在/没人在的空闲档位；换档后重新数连续空轮。"""
-        if quiet == self._quiet:
+        """切换有人在/没人在的空闲档位；换档后重新数连续空轮。客户端模式固定用有人在的档位。"""
+        if self._client_mode or quiet == self._quiet:
             return
         self._quiet = quiet
         self._empty_turns = 0
@@ -1346,9 +1355,12 @@ def _build_system_prompt(config: MaicraftConfig) -> str:
                 pieces.append(loaded)
         else:
             logger.warning(f"未找到人设文件 {path}，跳过人设加载")
+    base = SYSTEM_PROMPT
+    if config.mod.mode == "client":
+        base = f"{SYSTEM_PROMPT.rstrip()}\n\n{CLIENT_MODE_PROMPT}"
     if not pieces:
-        return SYSTEM_PROMPT
-    return f"{SYSTEM_PROMPT.rstrip()}\n\n## 人设与说话风格\n\n" + "\n\n".join(pieces)
+        return base
+    return f"{base.rstrip()}\n\n## 人设与说话风格\n\n" + "\n\n".join(pieces)
 
 
 def _image_data_url(image: ModImage) -> str:

@@ -11,11 +11,14 @@ import pytest
 
 import maicraft.main as main_module
 from maicraft.agent.memory_service import DisabledMemoryService
+from maicraft.client_supervisor import ClientSupervisor
 from maicraft.config import MaicraftConfig
+from maicraft.control_client import ControlClient
 from maicraft.maigo_adapter import MaigoAdapter, MaigoMemoryService
-from maicraft.main import build_agent, build_call, build_maigo, build_memory, check_mod, main
+from maicraft.main import build_agent, build_call, build_maigo, build_memory, build_supervisor, check_mod, main
 from maicraft.mod_client import ModClient, ModUnavailable
-from tests.fakes import SKILL_TEXT, SKILL_URI, FakeModClient, ok_envelope
+from maicraft.supervisor import Supervisor
+from tests.fakes import SKILL_TEXT, SKILL_URI, FakeModClient, FakeOnlineAgent, ok_envelope
 
 
 def make_mod(prepare: Callable[[FakeModClient], None] | None = None) -> tuple[ModClient, FakeModClient]:
@@ -173,6 +176,17 @@ def test_build_agent_assembles_a_resident_agent() -> None:
     agent = asyncio.run(build())
 
     assert agent is not None
+
+
+async def test_build_supervisor_follows_mod_mode() -> None:
+    """默认仍是服务端模式；只有写了 client 才跟着客户端进出世界。"""
+    mod, _fake = make_mod()
+    control = ControlClient("http://127.0.0.1:8767")
+    for data, expected in (({}, Supervisor), ({"mod": {"mode": "client"}}, ClientSupervisor)):
+        config = MaicraftConfig.model_validate(data)
+        supervisor = build_supervisor(config, mod, control, FakeOnlineAgent(), None, None)  # type: ignore[arg-type]
+        assert type(supervisor) is expected
+    await control.close()
 
 
 def test_main_version_prints_package_version(capsys: pytest.CaptureFixture[str]) -> None:
