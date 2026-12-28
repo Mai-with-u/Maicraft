@@ -38,7 +38,7 @@ src/maicraft/
 │   ├── goal_registry.py     # 目标登记表：下达给 mod 的目标在内存里的记录与通知文案
 │   ├── context.py           # 一轮对话里工具结果的收起与取回：太长或太旧时换成占位，原文按编号留着
 │   ├── local_tools.py       # 程序自己加给模型的八个本地工具：notes、read_skill、retrieve、recall、四个记忆写入
-│   ├── notes.py             # 模型写给自己的笔记和待办：每个 Minecraft 存档一份 JSON 文件
+│   ├── notes.py             # 模型写给自己的长期目标、笔记和待办：每个 Minecraft 存档一份 JSON 文件
 │   ├── skills.py            # mod 发布的技能：从 MCP 资源清单认出 skill:// 资源，按名字读正文
 │   ├── memory_service.py    # 共享记忆服务（MaiGO）的接口与空实现；接入还没实现
 │   ├── memory_tools.py      # 记忆写入工具：模型提议、代码全校验、通过即落库并记审计，驳回给自纠建议

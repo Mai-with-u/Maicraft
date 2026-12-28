@@ -12,6 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+import pytest
 from loguru import logger as loguru_logger
 
 from maicraft.agent.agent import Agent
@@ -568,6 +569,37 @@ async def test_idle_wake_until_max_empty_turns_then_external_event_resumes(tmp_p
         await harness.stop()
 
 
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("notes", {"notebook": "又改了一次"}),
+        ("observe", {"what": "self"}),
+        ("lookup", {"what": "abilities"}),
+        ("goal", {"operation": "list"}),
+        # 模型把参数写错类型时，mod 会拒绝，主循环要照常往下走
+        ("goal", {"operation": ["list"]}),
+    ],
+)
+async def test_turn_without_real_action_counts_as_empty(tmp_path: Path, tool: str, arguments: dict[str, Any]) -> None:
+    harness = Harness(tmp_path, config=make_config(idle_replan_minutes=1, max_empty_turns=2))
+    for index in range(10):
+        harness.llm.steps.append(llm_tool_call(tool, arguments, f"call-{index}"))
+        harness.llm.steps.append(llm_text())
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 2)
+        await pump()
+        harness.clock.advance(61)
+        await until(lambda: harness.llm.call_count >= 4)
+        await pump()
+        # 两轮都只是看看或改笔记，达到上限，不再空闲叫醒
+        harness.clock.advance(600)
+        await pump()
+        assert harness.llm.call_count == 4
+    finally:
+        await harness.stop()
+
+
 async def test_no_idle_wake_while_goal_tracked(tmp_path: Path) -> None:
     harness = Harness(tmp_path, config=make_config(idle_replan_minutes=1, max_empty_turns=1))
     harness.llm.steps.append(
@@ -584,6 +616,40 @@ async def test_no_idle_wake_while_goal_tracked(tmp_path: Path) -> None:
         assert harness.llm.call_count == 2
         harness.mod.finish(goal_id)
         await until(lambda: harness.llm.call_count >= 3)
+    finally:
+        await harness.stop()
+
+
+async def test_first_turn_after_restart_already_has_the_saved_notes(tmp_path: Path) -> None:
+    saved = Notes(tmp_path / "notes")
+    saved.use_world("aaaaaaaa-1111")
+    saved.set_long_term_goal("在海边建一座灯塔")
+    harness = Harness(tmp_path)
+    harness.mod.enter_world("aaaaaaaa-1111")
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        assert "在海边建一座灯塔" in user_text(harness.llm.calls[0])
+    finally:
+        await harness.stop()
+
+
+async def test_long_term_goal_from_people_is_marked_and_own_goal_reaches_next_turn(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, config=make_config(long_term_goal="把村子修好"))
+    harness.llm.steps.append(llm_tool_call("notes", {"long_term_goal": "在海边建一座灯塔"}, "call-notes"))
+    harness.llm.steps.append(llm_text())
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 2)
+        await pump()
+        assert "### 长期目标（人定的，优先）\n把村子修好" in user_text(harness.llm.calls[0])
+        # 系统提示词按这个小节标题告诉模型有没有人定的目标
+        assert "「长期目标（人定的，优先）」" in str(harness.llm.calls[0][0]["content"])
+        assert "在海边建一座灯塔" not in user_text(harness.llm.calls[0])
+        chat_message(harness.mod, "小林", "在吗", private=True)
+        harness.clock.advance(5)
+        await until(lambda: harness.llm.call_count >= 3)
+        assert "在海边建一座灯塔" in str(harness.llm.calls[2][-1]["content"])
     finally:
         await harness.stop()
 

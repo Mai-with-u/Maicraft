@@ -72,7 +72,7 @@ uv run maicraft --config 其他路径.toml  # 指定配置文件，默认用运�
 
 - `config.toml`：你的配置文件（第一次运行时从模板生成）。
 - `logs/`：一个按大小轮转的日志文件 `maicraft_<时间>.log`，轮转出的旧文件压缩保留。
-- `data/notes/`：模型写给自己的笔记和待办，按 Minecraft 存档分开，一个存档一个 JSON 文件。
+- `data/notes/`：模型写给自己的长期目标（配置里的 `long_term_goal` 优先，留空时才由模型自己定）、笔记和待办，按 Minecraft 存档分开，一个存档一个 JSON 文件。
 - `usage/`：模型用量记录，一个模型一个 JSON 文件，含 token 数和按内置价格表估算的费用。
 
 ## 无人值守部署（服务端模式）
@@ -88,7 +88,7 @@ uv run maicraft --config 其他路径.toml  # 指定配置文件，默认用运�
 - 公屏上有私聊或点名（原话里出现角色名或配置的称呼）的消息；其余公屏消息只进最近的聊天记录，不叫醒模型；
 - 空闲超过 `idle_replan_minutes` 分钟时主动叫醒，让模型重新想想做什么。
 
-一轮对话里，模型可以调用 mod 的四个工具：`observe`（看自己和周围）、`lookup`（查能力与资料）、`execute`（下达目标）、`goal`（查看与管理目标），以及程序自己提供的三个本地工具：`notes`（读写笔记和待办）、`read_skill`（读 mod 发布的技能正文）、`recall`（取回之前被收起的工具结果原文）。工具结果太长时在提示词里换成占位，原文按编号留着，模型可以用 `recall` 取回。
+一轮对话里，模型可以调用 mod 的四个工具：`observe`（看自己和周围）、`lookup`（查能力与资料）、`execute`（下达目标）、`goal`（查看与管理目标），以及程序自己提供的三个本地工具：`notes`（读写长期目标、笔记和待办）、`read_skill`（读 mod 发布的技能正文）、`recall`（取回之前被收起的工具结果原文）。工具结果太长时在提示词里换成占位，原文按编号留着，模型可以用 `recall` 取回。
 
 给模型看的完整提示词在 `src/maicraft/agent/prompts/system.md`。
 

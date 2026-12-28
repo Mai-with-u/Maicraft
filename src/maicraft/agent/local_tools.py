@@ -12,15 +12,17 @@ from typing import Any
 from .context import ContextStore
 from .goal_registry import json_text
 from .memory_tools import MEMORY_TOOL_NAMES, MemoryTools, memory_tool_definitions
-from .notes import Notes
+from .notes import MAX_LONG_TERM_GOAL_CHARS, Notes
 from .recall import RecallSearch, recall_tool_definition
 from .skills import SkillCatalog
 
-__all__ = ["LOCAL_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
+__all__ = ["LOCAL_TOOL_NAMES", "PASSIVE_TOOL_NAMES", "LocalTools", "local_tool_definitions"]
 
 # 两次群聊转达之间的最小间隔：转达是低频捎话，防止模型拿来刷屏
 _RELAY_COOLDOWN_MS = 30 * 60_000
 
+# 只查资料或只改笔记的工具：一轮里只用了它们，不算有实际动作
+PASSIVE_TOOL_NAMES = frozenset({"notes", "read_skill", "retrieve", "recall"})
 LOCAL_TOOL_NAMES = ("notes", "read_skill", "retrieve", "recall", "leave_game", "relay_to_group", *MEMORY_TOOL_NAMES)
 
 
@@ -32,13 +34,20 @@ def local_tool_definitions(*, can_leave_game: bool = True) -> list[dict[str, Any
             "function": {
                 "name": "notes",
                 "description": (
-                    "读写当前存档的笔记和待办，按存档跨重启保留。notebook 与 todos 都给时全量覆盖两者，"
-                    "只给一个时只覆盖那一个；两个都不给就是读取当前内容。"
+                    "读写当前存档的长期目标、笔记和待办，按存档跨重启保留。"
+                    "给了哪一项就全量覆盖哪一项，没给的不动；都不给就是读取当前内容。"
                     "这是当前存档的笔记，换存档后是另一份。"
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "long_term_goal": {
+                            "type": ["string", "null"],
+                            "description": (
+                                f"你自己定的长期目标，一两句话写清想做成什么，最多 {MAX_LONG_TERM_GOAL_CHARS} 字；"
+                                "空字符串表示不要了，不给或为 null 表示不改"
+                            ),
+                        },
                         "notebook": {
                             "type": ["string", "null"],
                             "description": "笔记本全文，全量覆盖；不给或为 null 表示不改",
@@ -55,6 +64,16 @@ def local_tool_definitions(*, can_leave_game: bool = True) -> list[dict[str, Any
                                         "enum": ["pending", "in_progress", "done"],
                                         "description": "推进状态",
                                     },
+                                    "id": {
+                                        "type": "string",
+                                        "description": "这条待办的短编号，自己起，不能重复；下面有小步时才需要",
+                                    },
+                                    "parent": {
+                                        "type": "string",
+                                        "description": "上级待办的 id，表示这是它下面的一步",
+                                    },
+                                    "reason": {"type": "string", "description": "为什么做"},
+                                    "done_when": {"type": "string", "description": "看到什么算做完"},
                                 },
                                 "required": ["content", "status"],
                             },
@@ -94,9 +113,9 @@ def local_tool_definitions(*, can_leave_game: bool = True) -> list[dict[str, Any
                 "name": "leave_game",
                 "description": (
                     "彻底断开角色并退出 Minecraft 服务器，结束本次上线会话。仅在本次游玩整体告一段落、"
-                    "决定下线休息时调用；如果还有未完成或排队中的目标，或正在等待睡觉、吃饭、避险等"
+                    "决定下线休息时调用；如果用 execute 下达的目标还在跑或排队，或正在等待睡觉、吃饭、避险等"
                     "后台生存任务完成，属于等待而不是下线——直接不调任何工具结束本轮等程序通知即可，"
-                    "切勿调用 leave_game。如果游戏里还有朋友在，可在参数里附一句简短道别或先用 chat 说完再调。"
+                    "切勿调用 leave_game（长期目标和没做完的待办不算，留到下次上线接着做）。如果游戏里还有朋友在，可在参数里附一句简短道别或先用 chat 说完再调。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -209,13 +228,20 @@ class LocalTools:
         return "这次没能转达到群里（MaiGO 没连上或当前没有进行中的场次），先在游戏公屏说话，稍后再试。"
 
     def _notes_tool(self, arguments: dict[str, Any]) -> str:
+        long_term_goal = arguments.get("long_term_goal")
         notebook = arguments.get("notebook")
         todos = arguments.get("todos")
+        problems: list[str] = []
+        if isinstance(long_term_goal, str):
+            self._notes.set_long_term_goal(long_term_goal)
         if isinstance(notebook, str):
             self._notes.set_notebook(notebook)
         if isinstance(todos, list):
-            self._notes.set_todos(todos)
-        return json_text(self._notes.document())
+            problems = self._notes.set_todos(todos)
+        document = json_text(self._notes.document())
+        if not problems:
+            return document
+        return document + "\n已保存，但有几处上下级没接上：" + "；".join(problems) + "。"
 
     def _retrieve_tool(self, handle: str) -> str:
         kept = self._store.get(handle)
