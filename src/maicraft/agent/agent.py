@@ -825,6 +825,10 @@ class Agent:
             "### 笔记（notes，当前存档）\n" + (json_text(self._notes.document()) or "（空）"),
             "### 可用技能（用 read_skill 按名字读）\n" + (self._skills.catalog_text() or "（mod 没有发布技能）"),
         ]
+        # 每轮用这次 self 读到的基地解释笔记；旧版模组缺字段时不猜主基地。
+        guidance = base_guidance(self_reply.data) if self_reply.ok else ""
+        if guidance:
+            sections.append("### 当前基地与旧工程\n" + guidance)
         long_term_goal = self._config.agent.long_term_goal.strip()
         if long_term_goal:
             sections.append("### 长期目标（人定的，优先）\n" + long_term_goal)
@@ -1421,6 +1425,31 @@ def _takes_action(tool_call: dict[str, Any]) -> bool:
     # 操作名写错类型或没写时，mod 会拒绝，同样什么都没做成
     operation = arguments.get("operation") if isinstance(arguments, dict) else None
     return isinstance(operation, str) and operation not in READ_ONLY_GOAL_OPERATIONS
+
+
+def base_guidance(data: Mapping[str, Any]) -> str:
+    """把当前发展地点和实际重生点分开交代，让跨轮笔记与旧工程有明确的时间背景。"""
+    bases = data.get("bases")
+    if not isinstance(bases, list):
+        return ""
+    names = {
+        item["name"]: item.get("status")
+        for item in bases
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"].strip()
+    }
+    if not names:
+        return ""
+    main = next((name for name, status in names.items() if status == "main"), None)
+    lines = [f"主基地「{main}」。" if main else "暂未指定主基地。"]
+    if any(status == "retired" for status in names.values()):
+        lines.append("停用基地的设施仅供回访，旧待办和笔记先核实地点再续做。")
+    respawn = data.get("respawn")
+    if isinstance(respawn, Mapping):
+        home = respawn.get("base")
+        if isinstance(home, str) and names.get(home) == "retired":
+            certainty = "在" if respawn.get("confirmed") is True else "可能在"
+            lines.append(f"重生点{certainty}停用基地「{home}」，请核实新址的床。")
+    return "".join(lines)
 
 
 def _idle_summary(idle_minutes: int, max_empty_turns: int) -> str:

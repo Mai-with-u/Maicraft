@@ -166,6 +166,24 @@ def chat_message(mod: FakeMod, sender: str, text: str, *, private: bool = False)
     mod.body_event("player", text, fields={"sender": sender, "text": text, "private": private})
 
 
+async def test_current_bases_explain_old_notes_and_respawn(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    harness.mod.self_view.update(
+        bases=[{"name": "河湾", "status": "main"}, {"name": "山坡", "status": "retired", "distance": 3000}],
+        current_base="河湾",
+        respawn={"base": "山坡", "confirmed": False},
+    )
+    harness.start()
+    try:
+        await until(lambda: harness.llm.call_count >= 1)
+        text = user_text(harness.llm.calls[0])
+        assert "主基地「河湾」" in text
+        assert "重生点可能在停用基地「山坡」" in text
+        assert "3000" in text
+    finally:
+        await harness.stop()
+
+
 async def test_first_turn_after_connect_then_silence_when_idle_disabled(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.start()
